@@ -5,6 +5,7 @@
 [![docs.rs](https://img.shields.io/docsrs/ramqp)](https://docs.rs/ramqp)
 [![downloads](https://img.shields.io/crates/d/ramqp.svg)](https://crates.io/crates/ramqp)
 [![license](https://img.shields.io/crates/l/ramqp.svg)](./LICENSE)
+[![Discord](https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/VXCQvUSk4Q)
 
 A from-scratch, **clean-room AMQP 1.0 stack** for Rust on `tokio` — a published
 client, a shared protocol engine, and a performance-first, highly-available
@@ -243,6 +244,12 @@ Publish order matters now that the repo is a workspace — see
 crates.io **before** `ramqp` 0.8.0 (the client's manifest requires it by
 version); `ramqp-broker` stays unpublished until its API stabilizes;
 `bench-compare` is never published.
+
+## Community
+
+Questions, ideas, or want to show what you're running rAMQP on? Join the
+[Zeros and Ones Discord](https://discord.gg/VXCQvUSk4Q). Ask in the #help forum, or chat in #general.
+Bugs and feature requests go in [GitHub issues](https://github.com/ZerosAndOnesLLC/rAMQP/issues). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
