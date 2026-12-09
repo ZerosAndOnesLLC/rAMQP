@@ -236,6 +236,10 @@ against a per-machine baseline, and a soak. See [`qa/README.md`](qa/README.md).
   interop suites (RabbitMQ, Artemis, ramqp-broker, Qpid JMS, Qpid Proton) and the
   netns partition test. Only if every gate job passes are the crates published
   to crates.io. Re-run a release with the workflow's manual dispatch and its tag.
+- **Discord announcement**: once the crates.io publish finishes for a stable release, `release.yml` calls
+  `discord-release.yml`, which posts the changes since the previous stable release of the same tag family (`v*` or `v*-broker`) to
+  Discord. Pre-releases aren't announced. The webhook is the `DISCORD_RELEASE_WEBHOOK`
+  repo secret. To re-announce a release, run `discord-release.yml` manually with its tag.
 
 ## Releasing
 
