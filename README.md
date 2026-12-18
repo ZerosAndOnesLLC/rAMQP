@@ -61,7 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Feature       | Effect                                                       |
 |---------------|--------------------------------------------------------------|
-| `rustls`      | `amqps://` via rustls + webpki-roots                         |
+| `rustls`      | `amqps://` via rustls (aws-lc-rs, PQ hybrid) + webpki-roots  |
 | `native-tls`  | `amqps://` via native-tls                                    |
 | `ws`          | `ws://` (AMQP over WebSocket); `wss://` also needs `rustls`  |
 | `scram`       | SASL `SCRAM-SHA-1/256/512`                                   |

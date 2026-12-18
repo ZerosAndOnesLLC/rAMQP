@@ -201,7 +201,7 @@ async fn presented_cert(addr: std::net::SocketAddr, ca_pem: &str) -> Vec<u8> {
         roots.add(c.unwrap()).unwrap();
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -287,7 +287,7 @@ async fn management_endpoint_over_tls() {
         roots.add(c.unwrap()).unwrap();
     }
     let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -430,7 +430,7 @@ async fn fabric_refuses_same_ca_certificates_that_name_no_seed() {
         .collect();
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(app_key.as_bytes()).unwrap();
     let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -537,7 +537,7 @@ async fn negotiated_tls(addr: std::net::SocketAddr, ca_pem: &str) {
         roots.add(c.unwrap()).unwrap();
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

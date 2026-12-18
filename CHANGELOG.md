@@ -20,6 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migration and a planned cluster upgrade path.
 - `ramqp`: dropped the unused `tracing` dependency (flagged by cargo's
   unused-dependency lint; nothing in the client used it).
+- **TLS on AWS-LC, with post-quantum key exchange.** rustls 0.23.49
+  deprecates its `ring` provider, which has no post-quantum algorithms. The
+  `ramqp` `rustls` feature and the broker's `tls` feature now build on
+  rustls's `aws-lc-rs` provider, and both offer the hybrid
+  X25519MLKEM768 key exchange first (X25519, P-256 and P-384 remain as
+  fallbacks). Peers without ML-KEM support still negotiate the classical
+  groups. `ring` is no longer in the dependency tree, test-only
+  dependencies included (`rcgen` now uses `aws_lc_rs`). The FIPS build is
+  unchanged.
+- Second dependency refresh (2026-12-18): `tikv-jemallocator` 0.7 → 0.8
+  (jemalloc feature), `aws-lc-rs` 1.20, rustls 0.23.49, tokio 1.54.2,
+  serde 1.0.230, serde_json 1.0.157, and patch updates across `Cargo.lock`.
+  openraft is still held at 0.9.26 (see above).
 
 ## [ramqp-broker 0.13.0] - 2026-11-13
 

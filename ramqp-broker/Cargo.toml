@@ -29,16 +29,16 @@ tokio = { version = "1", features = ["sync", "io-util", "net", "rt", "rt-multi-t
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 openraft = { version = "0.9.26", features = ["serde"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 base64 = "0.23"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 redb = { version = "5", optional = true }
 # The daemon's global allocator (wired up in the `ramqp-brokerd` bin). glibc's
 # malloc fragments under high connection churn (issue #23); jemalloc keeps RSS
 # and throughput flat.
-tikv-jemallocator = { version = "0.7", optional = true }
-# Server TLS (features `tls` — ring — or `fips` — AWS-LC FIPS 140-3).
+tikv-jemallocator = { version = "0.8", optional = true }
+# Server TLS (features `tls` — AWS-LC — or `fips` — AWS-LC FIPS 140-3).
 rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["tls12", "logging"] }
 # Fabric peer identity: a peer's certificate must name one of the seed hosts.
@@ -49,7 +49,7 @@ webpki = { package = "rustls-webpki", version = "0.103", optional = true, defaul
 ramqp = { path = "../ramqp", features = ["transaction", "scram", "rustls"] }
 tempfile = "3.27.0"
 # Test-time certificate authority for the TLS tests.
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 
 [features]
@@ -65,8 +65,8 @@ jemalloc = ["dep:tikv-jemallocator"]
 # this or `fips`.
 rustcrypto = ["ramqp-core/scram"]
 # Server TLS (AMQP + management listeners, cluster fabric mTLS) on rustls
-# with the ring provider.
-tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki", "rustls/ring", "tokio-rustls/ring"]
+# with the AWS-LC provider (X25519MLKEM768 post-quantum hybrid key exchange).
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:webpki", "rustls/aws-lc-rs", "tokio-rustls/aws-lc-rs"]
 # FIPS build: TLS on rustls's AWS-LC FIPS 140-3 provider AND SCRAM hashing on
 # AWS-LC FIPS — no other crypto backend. Build with
 # `--no-default-features --features fips[,jemalloc,store-redb]`; needs
