@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Large messages no longer stall forever (#57).** A message needing more
+  transfer frames than the peer's whole session incoming-window never
+  started: the sender waited for room for the entire message, and the
+  window only reopens after the peer receives frames. With RabbitMQ 4.x
+  (a 400-frame window, 128 KiB frames) every `send()` above about 52 MB hung.
+  A delivery now starts as soon as one frame fits and streams the rest as
+  the peer's flows reopen the window, keeping its frames together on its
+  link while other links interleave. If the peer settles a delivery before
+  its last frame arrives (e.g. rejects it early), the rest is aborted. The
+  fix is in `ramqp-core`, so it covers both `ramqp` producers and
+  `ramqp-broker` delivering to consumers.
+- When the session window reopens, the stalled sender that flushes first
+  now rotates, so one link streaming a large message cannot hold back the
+  others.
+- `ramqp-core`: the peer's session window is computed without wrapping.
+  A flow that shrank the window while our transfers were still in flight
+  produced a window of about 4 billion frames. It now saturates at 0, and
+  the base before the peer has received anything is our `begin`'s
+  next-outgoing-id rather than 0.
+
 ### Changed
 - **Dependency refresh.** `redb` 4 → 5 (store-redb feature). The broker's
   tables use no `Option<&str|String|bool|char>` columns and no custom

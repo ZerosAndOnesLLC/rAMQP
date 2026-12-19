@@ -36,6 +36,18 @@ pub struct PendingSend {
     pub reply: Option<Reply<DeliveryState, SendError>>,
 }
 
+/// Resume point of a multi-frame delivery whose first frame is on the wire
+/// but whose remaining frames wait for the peer to reopen the session window.
+/// The delivery itself stays at the front of the outbox until its last frame
+/// is queued, so its frames go out back to back on this link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SendProgress {
+    /// The delivery-id (transfer-id of the first frame).
+    pub(crate) delivery_id: u32,
+    /// Bytes of the body already queued.
+    pub(crate) offset: usize,
+}
+
 /// Per-sender-link state owned by the session.
 #[derive(Debug)]
 pub struct SenderLink {
@@ -62,6 +74,8 @@ pub struct SenderLink {
     pub outbox: VecDeque<PendingSend>,
     /// Our requested sender settle mode.
     pub settle_mode: SenderSettleMode,
+    /// The partially sent delivery at the outbox front, if any.
+    pub(crate) in_progress: Option<SendProgress>,
     next_tag: u64,
 }
 
@@ -87,6 +101,7 @@ impl SenderLink {
             pending: HashMap::new(),
             outbox: VecDeque::new(),
             settle_mode,
+            in_progress: None,
             next_tag: 0,
         }
     }
@@ -112,6 +127,7 @@ impl SenderLink {
             pending: HashMap::new(),
             outbox: VecDeque::new(),
             settle_mode,
+            in_progress: None,
             next_tag: 0,
         }
     }

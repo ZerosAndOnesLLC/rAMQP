@@ -349,3 +349,55 @@ async fn refused_attach_fails_the_attach() {
     c.detach().await.ok();
     conn.close().await.expect("close");
 }
+
+/// Issue #57: a message needing more transfer frames than the broker's whole
+/// session incoming-window (RabbitMQ 4.x: 400) must stream across window
+/// replenishments instead of never starting. Small frames make a 4 MiB body
+/// ~1000 frames, so it crosses the window without raising the broker's
+/// `max_message_size` (16 MiB by default on RabbitMQ 4.x).
+#[tokio::test]
+#[ignore = "requires a live AMQP 1.0 broker; set RAMQP_BROKER_URL and run with --ignored"]
+async fn message_larger_than_the_session_window_roundtrips() {
+    let url = broker_url();
+    let address = broker_address();
+    let address = address.as_str();
+
+    let mut config = ramqp::Config::default();
+    config.connection.max_frame_size = 4096;
+    let conn = ramqp::ConnectionBuilder::new(url.as_str())
+        .config(config)
+        .connect()
+        .await
+        .expect("connect");
+    let session = conn.begin_session().await.expect("begin session");
+    drain(&session, address).await;
+
+    const LEN: usize = 4 * 1024 * 1024;
+    let body: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+    let producer = session.create_producer(address).await.expect("producer");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(60),
+        producer.send(Message::data(body.clone())),
+    )
+    .await
+    .expect("send must not stall on the broker's session window")
+    .expect("send");
+    assert!(
+        matches!(outcome, DeliveryState::Accepted(_)),
+        "broker should accept the message, got {outcome:?}"
+    );
+
+    let mut consumer = session.create_consumer(address).await.expect("consumer");
+    let delivery = recv_within(&mut consumer, 60).await;
+    let message = delivery.message().expect("decodable message");
+    match &message.body {
+        ramqp::types::messaging::Body::Data(sections) => {
+            let received: Vec<u8> = sections.iter().flat_map(|s| s.iter().copied()).collect();
+            assert!(received == body, "body arrives byte-for-byte");
+        }
+        other => panic!("expected a data body, got {other:?}"),
+    }
+    consumer.accept(&delivery).await.expect("accept");
+
+    conn.close().await.expect("close");
+}
