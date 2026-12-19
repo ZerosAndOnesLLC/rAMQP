@@ -25,6 +25,9 @@ pub struct SessionWindows {
     pub next_incoming_id: u32,
     /// The peer's advertised outgoing-window.
     pub remote_outgoing_window: u32,
+    /// The transfer-id our `begin` advertised as its next-outgoing-id: the
+    /// base for the peer's window while its flows carry no next-incoming-id.
+    initial_outgoing_id: u32,
     /// Whether the incoming side has been initialized by the peer's `begin`.
     initialized: bool,
 }
@@ -40,8 +43,15 @@ impl SessionWindows {
             initial_incoming_window: config.incoming_window,
             next_incoming_id: 0,
             remote_outgoing_window: 0,
+            initial_outgoing_id: 0,
             initialized: false,
         }
+    }
+
+    /// Set the first transfer-id we send (our `begin`'s next-outgoing-id).
+    pub fn set_initial_outgoing_id(&mut self, id: u32) {
+        self.next_outgoing_id = id;
+        self.initial_outgoing_id = id;
     }
 
     /// Apply the peer's `begin` (learn its windows + initial transfer-id).
@@ -80,16 +90,23 @@ impl SessionWindows {
 
     /// Apply a peer `flow`, recomputing how much we may send.
     pub fn on_peer_flow(&mut self, flow: &Flow) {
-        if let Some(ni) = flow.next_incoming_id {
-            // remote-incoming-window = peer.next-incoming-id + peer.incoming-window
-            //                          - our next-outgoing-id
-            self.remote_incoming_window = ni
-                .wrapping_add(flow.incoming_window)
-                .wrapping_sub(self.next_outgoing_id);
+        // remote-incoming-window = peer.next-incoming-id + peer.incoming-window
+        //                          - our next-outgoing-id   (§2.5.6)
+        // computed as incoming-window minus the transfers still in flight
+        // (sent, but not yet seen by the peer when it wrote this flow). With
+        // no next-incoming-id the peer has seen nothing since our `begin`.
+        // Saturating, never wrapping: a peer that shrinks its window while
+        // our frames are in flight yields 0, not ~4 billion.
+        let seen = flow.next_incoming_id.unwrap_or(self.initial_outgoing_id);
+        let in_flight = self.next_outgoing_id.wrapping_sub(seen);
+        // A peer claiming to have seen transfers we never sent is out of
+        // spec; count nothing in flight rather than a near-u32::MAX backlog.
+        let in_flight = if in_flight > i32::MAX as u32 {
+            0
         } else {
-            // Peer has not received anything yet: window is just its incoming-window.
-            self.remote_incoming_window = flow.incoming_window.wrapping_sub(self.next_outgoing_id);
-        }
+            in_flight
+        };
+        self.remote_incoming_window = flow.incoming_window.saturating_sub(in_flight);
         self.next_incoming_id = self.next_incoming_id.max(flow.next_outgoing_id);
         self.remote_outgoing_window = flow.outgoing_window;
     }
@@ -161,6 +178,77 @@ mod tests {
         w.on_peer_flow(&flow);
         assert_eq!(w.remote_incoming_window, 4);
         assert!(w.can_send());
+    }
+
+    #[test]
+    fn flow_behind_our_sends_shrinks_window_without_wrapping() {
+        let mut w = windows();
+        w.on_peer_begin(&Begin {
+            incoming_window: 10,
+            ..Default::default()
+        });
+        for _ in 0..6 {
+            w.record_outgoing();
+        }
+        // The peer has seen 2 of our 6 transfers and shrinks its window to 3:
+        // 4 are still in flight, so nothing more may be sent.
+        w.on_peer_flow(&Flow {
+            next_incoming_id: Some(2),
+            incoming_window: 3,
+            ..Default::default()
+        });
+        assert_eq!(w.remote_incoming_window, 0);
+        assert!(!w.can_send());
+        // It catches up: 1 in flight, window 5 → 4 more may be sent.
+        w.on_peer_flow(&Flow {
+            next_incoming_id: Some(5),
+            incoming_window: 5,
+            ..Default::default()
+        });
+        assert_eq!(w.remote_incoming_window, 4);
+    }
+
+    #[test]
+    fn flow_window_survives_id_wraparound_and_max_window() {
+        let mut w = windows();
+        w.set_initial_outgoing_id(u32::MAX - 1);
+        w.on_peer_begin(&Begin {
+            incoming_window: 10,
+            ..Default::default()
+        });
+        for _ in 0..4 {
+            w.record_outgoing(); // ids MAX-1, MAX, 0, 1 → next is 2
+        }
+        w.on_peer_flow(&Flow {
+            next_incoming_id: Some(u32::MAX),
+            incoming_window: 10,
+            ..Default::default()
+        });
+        assert_eq!(w.remote_incoming_window, 7, "3 in flight across the wrap");
+
+        // Before the peer has seen anything, the base is our initial id.
+        w.on_peer_flow(&Flow {
+            next_incoming_id: None,
+            incoming_window: 10,
+            ..Default::default()
+        });
+        assert_eq!(w.remote_incoming_window, 6, "4 in flight since begin");
+
+        // A u32::MAX window is legitimate and must not be clamped.
+        w.on_peer_flow(&Flow {
+            next_incoming_id: Some(2),
+            incoming_window: u32::MAX,
+            ..Default::default()
+        });
+        assert_eq!(w.remote_incoming_window, u32::MAX);
+
+        // A peer claiming to be ahead of us counts as nothing in flight.
+        w.on_peer_flow(&Flow {
+            next_incoming_id: Some(100),
+            incoming_window: 8,
+            ..Default::default()
+        });
+        assert_eq!(w.remote_incoming_window, 8);
     }
 
     #[test]

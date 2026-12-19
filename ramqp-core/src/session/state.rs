@@ -133,7 +133,7 @@ impl Session {
             outgoing_window: begin.outgoing_window,
             handle_max: begin.handle_max,
         });
-        windows.next_outgoing_id = begin.next_outgoing_id;
+        windows.set_initial_outgoing_id(begin.next_outgoing_id);
         Session {
             session_id,
             local_channel,
