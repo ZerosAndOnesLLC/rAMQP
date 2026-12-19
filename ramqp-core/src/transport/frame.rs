@@ -5,10 +5,13 @@
 //! `fe2o3-amqp` "re-serialize to probe size" pattern is never used. Decoding is
 //! zero-copy: the frame body is a [`Bytes`] slice of the read buffer.
 
+use std::future::Future;
 use std::io::IoSlice;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 use crate::codec::{Decode, Encode};
 use crate::error::{ConnectError, ErrorKind};
@@ -175,11 +178,48 @@ const MIN_READ_CHUNK: usize = 4096;
 
 /// A transfer body at least this large is written zero-copy via a gathered
 /// (vectored) write instead of being copied into the write buffer — but only on
-/// vectored-capable streams (plain TCP). Smaller bodies are inlined, since the
-/// copy is cheaper than an extra scatter/gather segment.
+/// streams that report vectored-write support. Smaller bodies are inlined,
+/// since the copy is cheaper than an extra scatter/gather segment.
 const BODY_SEGMENT_THRESHOLD: usize = 4096;
 
+/// Unwritten output above which senders stop queueing transfer frames (and
+/// the client driver stops taking new commands) until the socket catches up.
+/// Bounds per-connection send buffering and keeps every write pass short, so
+/// the connection keeps reading while it writes (#57 follow-up: two peers
+/// each writing a large burst without reading deadlocked).
+pub const SEND_HIGH_WATER: usize = 4 << 20;
+
+/// Once a throttled transport's unwritten output falls to this, it reports
+/// [`IoEvent::Drained`] so the owner can resume the senders it held back.
+pub const SEND_LOW_WATER: usize = 1 << 20;
+
+/// A write buffer that grew past this for one burst (e.g. a large message on
+/// a non-vectored stream) is released once written, rather than kept at its
+/// high-water size for the connection's lifetime.
+const WRITE_BUF_RETAIN: usize = 1 << 20;
+
+/// The most segments handed to one gathered write.
+const MAX_IOV: usize = 64;
+
+/// What [`FramedTransport::next_event`] observed.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum IoEvent {
+    /// A complete inbound frame.
+    Frame(Frame),
+    /// The transport was throttled ([`FramedTransport::note_send_throttled`])
+    /// and its unwritten output has fallen to [`SEND_LOW_WATER`]: held-back
+    /// senders may queue more.
+    Drained,
+}
+
 /// A stream wrapper that reads/writes whole frames with buffered, batched IO.
+///
+/// Writes are resumable: queued output is written as far as the socket
+/// accepts, and the rest stays queued (with a cursor) for the next poll. The
+/// connection loops drive that through [`next_event`](Self::next_event),
+/// which keeps reading inbound frames while output drains, so a peer that is
+/// itself blocked writing to us can never deadlock the connection.
 #[derive(Debug)]
 pub struct FramedTransport<S> {
     stream: S,
@@ -188,9 +228,22 @@ pub struct FramedTransport<S> {
     /// Large transfer bodies held out of `write_buf` for a gathered write, each
     /// paired with the offset in `write_buf` at which it belongs on the wire.
     out_bodies: Vec<(usize, Bytes)>,
-    /// Whether the stream supports true vectored writes (plain TCP). On TLS /
-    /// WebSocket this is false and bodies are always inlined (no behavior change).
+    /// Total length of the bodies in `out_bodies`.
+    bodies_len: usize,
+    /// Wire bytes of the queued batch already written to the stream.
+    written: usize,
+    /// Bytes were written since the stream was last flushed.
+    needs_flush: bool,
+    /// A sender stopped queueing at [`SEND_HIGH_WATER`] and waits for
+    /// [`IoEvent::Drained`].
+    throttled: bool,
+    /// Bytes queued since the last [`take_queued`](Self::take_queued).
+    queued: usize,
+    /// Whether the stream supports true vectored writes. When false, bodies
+    /// are always inlined into `write_buf`.
     vectored: bool,
+    /// The write buffer's initial capacity (restored after a large burst).
+    write_cap: usize,
     max_frame_size: usize,
     last_read_size: usize,
 }
@@ -205,7 +258,13 @@ impl<S: IoStream> FramedTransport<S> {
             read_buf: BytesMut::with_capacity(cap),
             write_buf: BytesMut::with_capacity(cap),
             out_bodies: Vec::new(),
+            bodies_len: 0,
+            written: 0,
+            needs_flush: false,
+            throttled: false,
+            queued: 0,
             vectored,
+            write_cap: cap,
             max_frame_size: max_frame_size as usize,
             last_read_size: 0,
         }
@@ -232,13 +291,38 @@ impl<S: IoStream> FramedTransport<S> {
     }
 
     /// Read and decode the next frame. Cancel-safe: partial reads accumulate in
-    /// the internal buffer, so a cancelled call loses no data.
+    /// the internal buffer, so a cancelled call loses no data. Does not write;
+    /// a connection loop uses [`next_event`](Self::next_event) instead.
     pub async fn read_frame(&mut self) -> Result<Frame, ConnectError> {
+        std::future::poll_fn(|cx| self.poll_read_frame(cx)).await
+    }
+
+    /// Wait for the next inbound frame while writing queued output as the
+    /// socket accepts it; or, when throttled, until output drains to
+    /// [`SEND_LOW_WATER`]. Cancel-safe: written bytes are tracked and partial
+    /// reads stay buffered.
+    pub async fn next_event(&mut self) -> Result<IoEvent, ConnectError> {
+        std::future::poll_fn(|cx| {
+            if (self.pending_bytes() > 0 || self.needs_flush)
+                && let Poll::Ready(Err(e)) = self.poll_write_queued(cx)
+            {
+                return Poll::Ready(Err(e));
+            }
+            if self.throttled && self.pending_bytes() <= SEND_LOW_WATER {
+                self.throttled = false;
+                return Poll::Ready(Ok(IoEvent::Drained));
+            }
+            self.poll_read_frame(cx).map(|r| r.map(IoEvent::Frame))
+        })
+        .await
+    }
+
+    fn poll_read_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<Frame, ConnectError>> {
         loop {
             let before = self.read_buf.len();
             if let Some(frame) = decode_frame(&mut self.read_buf, self.max_frame_size)? {
                 self.last_read_size = before - self.read_buf.len();
-                return Ok(frame);
+                return Poll::Ready(Ok(frame));
             }
             // Re-establish a worthwhile chunk of spare capacity before reading so
             // the socket read pulls many bytes per syscall rather than repeatedly
@@ -247,13 +331,15 @@ impl<S: IoStream> FramedTransport<S> {
             // frames are split off and dropped.
             self.read_buf
                 .reserve(self.max_frame_size.clamp(MIN_READ_CHUNK, READ_CHUNK));
-            let n = self.stream.read_buf(&mut self.read_buf).await?;
+            // `read_buf` is cancel-safe: a pending read drops no data.
+            let read = self.stream.read_buf(&mut self.read_buf);
+            let n = ready!(std::pin::pin!(read).poll(cx))?;
             if n == 0 {
-                return Err(if self.read_buf.is_empty() {
+                return Poll::Ready(Err(if self.read_buf.is_empty() {
                     ConnectError::msg(ErrorKind::PeerClosed, "connection closed by peer")
                 } else {
                     proto_err("connection closed mid-frame")
-                });
+                }));
             }
         }
     }
@@ -265,90 +351,114 @@ impl<S: IoStream> FramedTransport<S> {
         performative: &Performative,
         payload: Option<&[u8]>,
     ) {
+        let before = self.write_buf.len();
         encode_amqp_frame(&mut self.write_buf, channel, performative, payload);
+        self.queued += self.write_buf.len() - before;
     }
 
     /// Queue a transfer frame whose `body` is the message payload.
     ///
     /// On a vectored-capable stream a large body is held out of `write_buf` and
-    /// written zero-copy at flush (no body memcpy); otherwise — and for small
-    /// bodies — it is inlined exactly as [`queue_amqp`](Self::queue_amqp) would.
+    /// written zero-copy (no body memcpy); otherwise — and for small bodies —
+    /// it is inlined exactly as [`queue_amqp`](Self::queue_amqp) would.
     pub fn queue_transfer(&mut self, channel: u16, performative: &Performative, body: Bytes) {
+        let before = self.write_buf.len();
         if self.vectored && body.len() >= BODY_SEGMENT_THRESHOLD {
             encode_amqp_header(&mut self.write_buf, channel, performative, body.len());
             // The body belongs on the wire right after this header/performative.
+            self.bodies_len += body.len();
+            self.queued += body.len();
             self.out_bodies.push((self.write_buf.len(), body));
         } else {
             encode_amqp_frame(&mut self.write_buf, channel, performative, Some(&body));
         }
+        self.queued += self.write_buf.len() - before;
     }
 
     /// Queue a SASL frame in the write buffer.
     pub fn queue_sasl(&mut self, frame: &SaslFrame) {
+        let before = self.write_buf.len();
         encode_sasl_frame(&mut self.write_buf, frame);
+        self.queued += self.write_buf.len() - before;
     }
 
     /// Queue an empty heartbeat frame.
     pub fn queue_empty(&mut self, channel: u16) {
         encode_empty_frame(&mut self.write_buf, channel);
+        self.queued += FRAME_HEADER_LEN;
     }
 
-    /// Number of queued, unflushed bytes (inline buffer plus held bodies).
+    /// Number of queued, not yet written bytes (inline buffer plus held bodies).
+    #[inline]
     pub fn pending_bytes(&self) -> usize {
-        self.write_buf.len() + self.out_bodies.iter().map(|(_, b)| b.len()).sum::<usize>()
+        self.write_buf.len() + self.bodies_len - self.written
     }
 
-    /// Flush all queued frames in a single write + flush.
+    /// Bytes queued since the previous call (for send metrics and the
+    /// heartbeat's "we sent something" bookkeeping); resets the count.
+    pub fn take_queued(&mut self) -> usize {
+        std::mem::take(&mut self.queued)
+    }
+
+    /// Whether senders should stop queueing transfer frames for now.
+    #[inline]
+    pub fn send_backlogged(&self) -> bool {
+        self.pending_bytes() >= SEND_HIGH_WATER
+    }
+
+    /// Record that a sender held work back at [`SEND_HIGH_WATER`]; the next
+    /// [`next_event`](Self::next_event) reports [`IoEvent::Drained`] once the
+    /// backlog is down to [`SEND_LOW_WATER`].
+    pub fn note_send_throttled(&mut self) {
+        self.throttled = true;
+    }
+
+    /// Write all queued frames and flush the stream.
     pub async fn flush(&mut self) -> Result<(), ConnectError> {
-        if self.write_buf.is_empty() {
-            return Ok(());
-        }
-        if self.out_bodies.is_empty() {
-            self.stream.write_all(&self.write_buf).await?;
-        } else {
-            self.flush_gathered().await?;
-            self.out_bodies.clear();
-        }
-        self.write_buf.clear();
-        self.stream.flush().await?;
-        Ok(())
+        std::future::poll_fn(|cx| self.poll_write_queued(cx)).await
     }
 
-    /// Write the queued frames via a single gathered (vectored) write,
-    /// interleaving the inline header/performative runs with the held bodies in
-    /// wire order so no body is copied into `write_buf`.
-    async fn flush_gathered(&mut self) -> Result<(), ConnectError> {
-        let Self {
-            stream,
-            write_buf,
-            out_bodies,
-            ..
-        } = self;
-        let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(out_bodies.len() * 2 + 1);
-        let mut pos = 0usize;
-        for (off, body) in out_bodies.iter() {
-            if *off > pos {
-                slices.push(IoSlice::new(&write_buf[pos..*off]));
+    /// Write queued output until it is all written and flushed (`Ready(Ok)`)
+    /// or the stream would block (`Pending`, progress kept in `written`).
+    fn poll_write_queued(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ConnectError>> {
+        loop {
+            let total = self.write_buf.len() + self.bodies_len;
+            if self.written < total {
+                let n = if self.out_bodies.is_empty() {
+                    ready!(
+                        Pin::new(&mut self.stream).poll_write(cx, &self.write_buf[self.written..])
+                    )?
+                } else {
+                    let mut iov = [IoSlice::new(&[]); MAX_IOV];
+                    let used = gather(&self.write_buf, &self.out_bodies, self.written, &mut iov);
+                    ready!(Pin::new(&mut self.stream).poll_write_vectored(cx, &iov[..used]))?
+                };
+                if n == 0 {
+                    return Poll::Ready(Err(ConnectError::msg(
+                        ErrorKind::PeerClosed,
+                        "connection closed during write",
+                    )));
+                }
+                self.written += n;
+                self.needs_flush = true;
+                continue;
             }
-            slices.push(IoSlice::new(&body[..]));
-            pos = *off;
-        }
-        if pos < write_buf.len() {
-            slices.push(IoSlice::new(&write_buf[pos..]));
-        }
-
-        let mut remaining: &mut [IoSlice<'_>] = &mut slices;
-        while !remaining.is_empty() {
-            let n = stream.write_vectored(remaining).await?;
-            if n == 0 {
-                return Err(ConnectError::msg(
-                    ErrorKind::PeerClosed,
-                    "connection closed during write",
-                ));
+            if total > 0 {
+                self.out_bodies.clear();
+                self.bodies_len = 0;
+                self.written = 0;
+                if self.write_buf.capacity() > WRITE_BUF_RETAIN.max(self.write_cap) {
+                    self.write_buf = BytesMut::with_capacity(self.write_cap);
+                } else {
+                    self.write_buf.clear();
+                }
             }
-            IoSlice::advance_slices(&mut remaining, n);
+            if self.needs_flush {
+                ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
+                self.needs_flush = false;
+            }
+            return Poll::Ready(Ok(()));
         }
-        Ok(())
     }
 
     /// Convenience: queue one AMQP frame and flush immediately.
@@ -367,6 +477,40 @@ impl<S: IoStream> FramedTransport<S> {
         self.queue_sasl(frame);
         self.flush().await
     }
+}
+
+/// Fill `iov` with the unwritten part of the queued output in wire order —
+/// the inline header/performative runs of `write_buf` interleaved with the
+/// held bodies — skipping the first `skip` bytes. Returns the slices used.
+fn gather<'a>(
+    write_buf: &'a [u8],
+    bodies: &'a [(usize, Bytes)],
+    mut skip: usize,
+    iov: &mut [IoSlice<'a>; MAX_IOV],
+) -> usize {
+    let mut used = 0;
+    let mut push = |seg: &'a [u8]| -> bool {
+        if seg.is_empty() {
+            return true;
+        }
+        if skip >= seg.len() {
+            skip -= seg.len();
+            return true;
+        }
+        iov[used] = IoSlice::new(&seg[skip..]);
+        skip = 0;
+        used += 1;
+        used < MAX_IOV
+    };
+    let mut pos = 0;
+    for (off, body) in bodies {
+        if !push(&write_buf[pos..*off]) || !push(&body[..]) {
+            return used;
+        }
+        pos = *off;
+    }
+    push(&write_buf[pos..]);
+    used
 }
 
 #[cfg(test)]
@@ -494,5 +638,124 @@ mod tests {
             FrameBody::Amqp(Performative::Close(_), None)
         ));
         assert_eq!(ct.read_frame().await.unwrap().body, FrameBody::Empty);
+    }
+
+    fn transfer(handle: u32) -> Performative {
+        Performative::Transfer(crate::types::performatives::Transfer {
+            handle,
+            ..Default::default()
+        })
+    }
+
+    /// Both ends queue more than the pipe holds, then each waits for the
+    /// other's frames. Whole-burst flushes with reads suspended deadlocked
+    /// here; `next_event` keeps reading while it writes.
+    #[tokio::test]
+    async fn peers_writing_large_bursts_both_ways_do_not_deadlock() {
+        const FRAMES: usize = 128;
+        let (a, b) = tokio::io::duplex(8 * 1024);
+        let run = |io| async move {
+            let mut t = FramedTransport::new(io, 1 << 16);
+            for i in 0..FRAMES {
+                t.queue_transfer(0, &transfer(i as u32), Bytes::from(vec![i as u8; 8 * 1024]));
+            }
+            let mut received = 0;
+            while received < FRAMES {
+                match t.next_event().await.unwrap() {
+                    IoEvent::Frame(f) => match f.body {
+                        FrameBody::Amqp(Performative::Transfer(tr), Some(body)) => {
+                            assert_eq!(tr.handle as usize, received);
+                            assert!(body.iter().all(|&x| x == received as u8));
+                            received += 1;
+                        }
+                        other => panic!("unexpected {other:?}"),
+                    },
+                    IoEvent::Drained => {}
+                }
+            }
+            t.flush().await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(run(a), run(b));
+        })
+        .await
+        .expect("both peers finish: neither blocks the other's writes");
+    }
+
+    #[tokio::test]
+    async fn throttled_transport_reports_drained_at_low_water() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let mut t = FramedTransport::new(a, 1 << 20);
+        let reader = tokio::spawn(async move {
+            let mut r = FramedTransport::new(b, 1 << 20);
+            let mut n = 0;
+            while r.read_frame().await.is_ok() {
+                n += 1;
+            }
+            n
+        });
+        for i in 0..80 {
+            t.queue_transfer(0, &transfer(i), Bytes::from(vec![0u8; 64 * 1024]));
+        }
+        assert!(
+            t.send_backlogged(),
+            "5 MiB queued is over the high-water mark"
+        );
+        t.note_send_throttled();
+        loop {
+            if let IoEvent::Drained = t.next_event().await.unwrap() {
+                break;
+            }
+        }
+        assert!(t.pending_bytes() <= SEND_LOW_WATER);
+        assert!(!t.send_backlogged());
+        t.flush().await.unwrap();
+        drop(t);
+        assert_eq!(reader.await.unwrap(), 80);
+    }
+
+    #[tokio::test]
+    async fn write_buffer_is_released_after_a_large_burst() {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let mut t = FramedTransport::new(a, 1 << 16);
+        let reader = tokio::spawn(async move {
+            let mut r = FramedTransport::new(b, 1 << 16);
+            while r.read_frame().await.is_ok() {}
+        });
+        // Bodies under the gathered-write threshold are copied into write_buf.
+        for i in 0..1024 {
+            t.queue_transfer(0, &transfer(i), Bytes::from(vec![0u8; 2 * 1024]));
+        }
+        assert!(t.write_buf.capacity() > WRITE_BUF_RETAIN);
+        t.flush().await.unwrap();
+        assert!(t.write_buf.capacity() <= WRITE_BUF_RETAIN);
+        assert_eq!(t.pending_bytes(), 0);
+        drop(t);
+        reader.await.unwrap();
+    }
+
+    #[test]
+    fn gather_resumes_at_any_offset_in_wire_order() {
+        let write_buf = b"hhhhIIIIjjjj";
+        let bodies = vec![
+            (4usize, Bytes::from_static(b"BODY-ONE")),
+            (8usize, Bytes::from_static(b"body-two!")),
+        ];
+        let wire: Vec<u8> = [&b"hhhh"[..], b"BODY-ONE", b"IIII", b"body-two!", b"jjjj"].concat();
+        for skip in 0..=wire.len() {
+            let mut iov = [IoSlice::new(&[]); MAX_IOV];
+            let used = gather(write_buf, &bodies, skip, &mut iov);
+            let got: Vec<u8> = iov[..used].iter().flat_map(|s| s.iter().copied()).collect();
+            assert_eq!(got, &wire[skip..], "skip {skip}");
+        }
+    }
+
+    #[test]
+    fn gather_stops_at_the_segment_limit() {
+        let bodies: Vec<(usize, Bytes)> =
+            (1..=100).map(|i| (i, Bytes::from_static(b"x"))).collect();
+        let write_buf = vec![b'h'; 101];
+        let mut iov = [IoSlice::new(&[]); MAX_IOV];
+        assert_eq!(gather(&write_buf, &bodies, 0, &mut iov), MAX_IOV);
     }
 }

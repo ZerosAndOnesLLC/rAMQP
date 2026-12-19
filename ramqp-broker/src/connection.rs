@@ -27,7 +27,7 @@ use ramqp_core::sasl::scram::ScramMechanism;
 use ramqp_core::sasl::server::{ScramServer, ScramVerifier, parse_plain_response};
 use ramqp_core::session::state::Session;
 use ramqp_core::transport::IoStream;
-use ramqp_core::transport::frame::{Frame, FrameBody, FramedTransport};
+use ramqp_core::transport::frame::{Frame, FrameBody, FramedTransport, IoEvent};
 use ramqp_core::transport::header::{ProtocolHeader, accept as accept_header};
 use ramqp_core::types::definitions::{
     AmqpError as AmqpCondition, ConnectionError, Error as AmqpError, ErrorCondition, Role,
@@ -51,6 +51,10 @@ use crate::txn::{
 /// How many queue commands to coalesce under one flush (mirrors the client
 /// driver's batching; bounds per-wakeup work so reads aren't starved).
 const CMD_BATCH_MAX: usize = 64;
+
+/// How long a closing connection waits to write its `close` and read the
+/// peer's, so a peer that stopped reading cannot hold the task forever.
+const CLOSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Serve one accepted byte stream to completion (handshake + event loop).
 pub(crate) async fn serve<S: IoStream>(
@@ -747,13 +751,28 @@ impl<S: IoStream> BrokerConnection<S> {
                     }
                 }
 
-                frame = self.transport.read_frame() => {
-                    let frame = frame?;
-                    self.heartbeat.record_recv();
-                    let done = self.handle_frame(frame).await?;
-                    self.flush().await?;
-                    if done {
-                        return Ok(());
+                // `next_event` also writes queued output as the socket accepts
+                // it, so a client that is itself blocked writing to us keeps
+                // being read (whole-burst flushes with reads suspended
+                // deadlocked a connection exchanging large messages both ways).
+                event = self.transport.next_event() => {
+                    match event? {
+                        IoEvent::Frame(frame) => {
+                            self.heartbeat.record_recv();
+                            let done = self.handle_frame(frame).await?;
+                            self.note_queued();
+                            if done {
+                                self.transport.flush().await?;
+                                return Ok(());
+                            }
+                        }
+                        // The write backlog drained: let held-back senders go on.
+                        IoEvent::Drained => {
+                            for session in self.sessions.values_mut() {
+                                session.resume_senders(&mut self.transport, self.max_frame_size);
+                            }
+                            self.note_queued();
+                        }
                     }
                 }
 
@@ -767,7 +786,7 @@ impl<S: IoStream> BrokerConnection<S> {
                             Err(_) => break,
                         }
                     }
-                    self.flush().await?;
+                    self.note_queued();
                 }
 
                 Some(cmd) = self.fanout_acks.next() => {
@@ -775,7 +794,7 @@ impl<S: IoStream> BrokerConnection<S> {
                     while let Some(Some(next)) = self.fanout_acks.next().now_or_never() {
                         self.handle_cmd(next);
                     }
-                    self.flush().await?;
+                    self.note_queued();
                 }
 
                 Some(done) = self.txn_results.next() => {
@@ -789,7 +808,7 @@ impl<S: IoStream> BrokerConnection<S> {
                     while let Some(Some(next)) = self.txn_results.next().now_or_never() {
                         self.report_txn_done(next);
                     }
-                    self.flush().await?;
+                    self.note_queued();
                 }
 
                 Some(result) = self.settlements.next() => {
@@ -813,7 +832,7 @@ impl<S: IoStream> BrokerConnection<S> {
                     match action {
                         HeartbeatAction::SendEmpty => {
                             self.transport.queue_empty(0);
-                            self.flush().await?;
+                            self.note_queued();
                         }
                         HeartbeatAction::PeerTimedOut => {
                             return Err(ConnectError::msg(
@@ -826,10 +845,10 @@ impl<S: IoStream> BrokerConnection<S> {
                 }
 
                 _ = shutdown_changed => {
-                    // Graceful server shutdown: close the connection.
+                    // Graceful server shutdown: close the connection. The close
+                    // is written (behind any backlog) while awaiting the peer's.
                     self.transport
-                        .send_amqp(0, &Performative::Close(Close { error: None }), None)
-                        .await?;
+                        .queue_amqp(0, &Performative::Close(Close { error: None }), None);
                     self.await_peer_close().await;
                     return Ok(());
                 }
@@ -1006,12 +1025,12 @@ impl<S: IoStream> BrokerConnection<S> {
         }
     }
 
-    async fn flush(&mut self) -> Result<(), ConnectError> {
-        if self.transport.pending_bytes() > 0 {
-            self.transport.flush().await?;
+    /// Output queued while handling an event is written by the next
+    /// `next_event` poll; record it for the heartbeat now.
+    fn note_queued(&mut self) {
+        if self.transport.take_queued() > 0 {
             self.heartbeat.record_send();
         }
-        Ok(())
     }
 
     /// Handle one command from a queue actor. Both commands carry the
@@ -2390,21 +2409,24 @@ impl<S: IoStream> BrokerConnection<S> {
             _ => AmqpCondition::InternalError.into(),
         };
         let error = AmqpError::new(condition, Some(err.to_string()));
-        let _ = self
-            .transport
-            .send_amqp(0, &Performative::Close(Close { error: Some(error) }), None)
-            .await;
+        // Bounded: a peer that stopped reading must not hold the task forever.
+        let _ = tokio::time::timeout(
+            CLOSE_WRITE_TIMEOUT,
+            self.transport
+                .send_amqp(0, &Performative::Close(Close { error: Some(error) }), None),
+        )
+        .await;
     }
 
-    /// After we initiate `close`, wait briefly for the peer's `close`.
+    /// After we initiate `close`, write it and wait briefly for the peer's.
     async fn await_peer_close(&mut self) {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let _ = tokio::time::timeout(CLOSE_WRITE_TIMEOUT, async {
             loop {
-                match self.transport.read_frame().await {
-                    Ok(Frame {
+                match self.transport.next_event().await {
+                    Ok(IoEvent::Frame(Frame {
                         body: FrameBody::Amqp(Performative::Close(_), _),
                         ..
-                    }) => break,
+                    })) => break,
                     Ok(_) => continue,
                     Err(_) => break,
                 }

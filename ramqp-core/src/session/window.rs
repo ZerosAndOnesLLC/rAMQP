@@ -74,11 +74,14 @@ impl SessionWindows {
     }
 
     /// Record that we received a transfer with `transfer_id`. Returns `true` if
-    /// our incoming-window is now low enough to warrant replenishing via `flow`.
+    /// our incoming-window is now low enough to warrant replenishing via `flow`:
+    /// at half the configured window, so the sender's grant arrives while it
+    /// still has room and a stream larger than the window never stops for a
+    /// round trip per window.
     pub fn record_incoming(&mut self, _transfer_id: u32) -> bool {
         self.next_incoming_id = self.next_incoming_id.wrapping_add(1);
         self.incoming_window = self.incoming_window.saturating_sub(1);
-        self.incoming_window == 0
+        self.incoming_window <= self.initial_incoming_window / 2
     }
 
     /// Reset our incoming-window to the configured value (after sending a
@@ -249,6 +252,18 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(w.remote_incoming_window, 8);
+    }
+
+    #[test]
+    fn replenish_is_due_at_half_the_window() {
+        let mut w = windows(); // incoming window 10
+        w.on_peer_begin(&Begin::default());
+        for i in 1..=4 {
+            assert!(!w.record_incoming(0), "{i} of 10 received: not yet");
+        }
+        assert!(w.record_incoming(0), "half the window used: grant more now");
+        w.replenish_incoming();
+        assert_eq!(w.incoming_window, 10);
     }
 
     #[test]

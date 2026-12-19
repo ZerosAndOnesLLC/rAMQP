@@ -161,6 +161,65 @@ async fn amqps_listener_serves_tls_clients() {
     shutdown.shutdown();
 }
 
+/// Multi-MiB bodies both ways on one TLS connection: the client's gathered
+/// (vectored) body writes go through rustls, and neither side may stop
+/// reading while it writes.
+#[tokio::test]
+async fn large_messages_both_ways_over_tls() {
+    use ramqp::types::messaging::Body;
+    const COUNT: usize = 6;
+    const LEN: usize = 6 * 1024 * 1024;
+    let pki = Pki::new("ca");
+    let (cert, key) = pki.leaf_files("server");
+    let mut config = BrokerConfig::default();
+    config.tls = Some(TlsServerConfig::new(cert, key));
+    config.tls_listen = Some("127.0.0.1:0".to_owned());
+    let (addr, shutdown) = start(config).await;
+
+    let conn = ConnectionBuilder::new(format!("amqps://localhost:{}", addr.port()))
+        .tls(client_tls(&pki, None))
+        .connect()
+        .await
+        .expect("connect");
+    let session = conn.begin_session().await.expect("session");
+    let producer = session
+        .create_producer("/queues/tls-large")
+        .await
+        .expect("producer");
+    let mut consumer = session
+        .create_consumer("/queues/tls-large")
+        .await
+        .expect("consumer");
+    let consume = async {
+        for i in 0..COUNT {
+            let d = consumer.recv().await.expect("delivery");
+            match &d.message().expect("decodable").body {
+                Body::Data(sections) => {
+                    assert_eq!(sections.iter().map(|s| s.len()).sum::<usize>(), LEN);
+                    assert!(sections.iter().all(|s| s.iter().all(|&b| b == i as u8)));
+                }
+                other => panic!("expected a data body, got {other:?}"),
+            }
+            consumer.accept(&d).await.expect("accept");
+        }
+    };
+    let produce = async {
+        for i in 0..COUNT {
+            producer
+                .send(Message::data(vec![i as u8; LEN]))
+                .await
+                .expect("send");
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(produce, consume);
+    })
+    .await
+    .expect("large TLS traffic both ways completes");
+    conn.close().await.expect("close");
+    shutdown.shutdown();
+}
+
 #[tokio::test]
 async fn mutual_tls_requires_a_client_certificate() {
     let pki = Pki::new("ca");

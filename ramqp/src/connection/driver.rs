@@ -18,7 +18,7 @@ use crate::observe::{ConnectionEvent, EventBus, SharedMetrics};
 use crate::proto::{DriverCommand, Reply, SessionEvent, SessionOpened};
 use crate::session::state::{Session, SessionPhase};
 use crate::transport::IoStream;
-use crate::transport::frame::{Frame, FrameBody, FramedTransport};
+use crate::transport::frame::{Frame, FrameBody, FramedTransport, IoEvent};
 use crate::types::definitions::Error as AmqpError;
 use crate::types::performatives::{Begin, Close, End, Performative};
 
@@ -165,6 +165,12 @@ impl<S: IoStream> Driver<S> {
 
     async fn event_loop(&mut self) -> Result<(), ConnectError> {
         loop {
+            // The command arm is closed while the write backlog is high; ask
+            // the transport for `Drained` so the loop wakes to reopen it as
+            // soon as the socket catches up (not only when a frame arrives).
+            if self.transport.send_backlogged() {
+                self.transport.note_send_throttled();
+            }
             tokio::select! {
                 biased;
 
@@ -172,18 +178,38 @@ impl<S: IoStream> Driver<S> {
                 // which then produces a burst of settlements that the command arm
                 // below coalesces into a single disposition write (instead of one
                 // tiny write per accept in the tight recv->accept ping-pong).
-                frame = self.transport.read_frame() => {
-                    let frame = frame?;
-                    self.heartbeat.record_recv();
-                    self.metrics.on_frame_received(self.transport.last_read_size());
-                    let done = self.handle_frame(frame).await?;
-                    self.flush().await?;
-                    if done {
-                        return Ok(());
+                //
+                // `next_event` also writes queued output as the socket accepts
+                // it, so a peer that is itself blocked writing to us keeps being
+                // read: whole-burst flushes with reads suspended deadlocked two
+                // peers exchanging large messages on one connection.
+                event = self.transport.next_event() => {
+                    match event? {
+                        IoEvent::Frame(frame) => {
+                            self.heartbeat.record_recv();
+                            self.metrics.on_frame_received(self.transport.last_read_size());
+                            let done = self.handle_frame(frame).await?;
+                            self.note_queued();
+                            if done {
+                                self.transport.flush().await?;
+                                return Ok(());
+                            }
+                        }
+                        // The write backlog drained: let held-back senders go on.
+                        IoEvent::Drained => {
+                            let max = self.negotiated.max_frame_size as usize;
+                            for session in self.sessions.values_mut() {
+                                session.resume_senders(&mut self.transport, max);
+                            }
+                            self.note_queued();
+                        }
                     }
                 }
 
-                command = self.commands.recv() => {
+                // Backpressure: while the socket is not keeping up, leave new
+                // commands in the (bounded) channel so callers wait instead of
+                // growing the outbox.
+                command = self.commands.recv(), if !self.transport.send_backlogged() => {
                     match command {
                         Some(command) => {
                             let mut done = self.handle_command(command).await?;
@@ -205,14 +231,14 @@ impl<S: IoStream> Driver<S> {
                                     Err(_) => break,
                                 }
                             }
-                            self.flush().await?;
+                            self.note_queued();
                             if done {
                                 return Ok(());
                             }
                         }
                         // All user handles dropped: close gracefully.
                         None => {
-                            self.send_close(None).await?;
+                            self.queue_close(None);
                             self.await_peer_close().await?;
                             return Ok(());
                         }
@@ -223,8 +249,7 @@ impl<S: IoStream> Driver<S> {
                     match action {
                         HeartbeatAction::SendEmpty => {
                             self.transport.queue_empty(0);
-                            self.transport.flush().await?;
-                            self.heartbeat.record_send();
+                            self.note_queued();
                         }
                         HeartbeatAction::PeerTimedOut => {
                             return Err(ConnectError::msg(
@@ -401,8 +426,7 @@ impl<S: IoStream> Driver<S> {
             self.metrics.clone(),
         );
         self.transport
-            .send_amqp(channel, &Performative::Begin(begin), None)
-            .await?;
+            .queue_amqp(channel, &Performative::Begin(begin), None);
         self.sessions.insert(channel, session);
         Ok(())
     }
@@ -416,8 +440,7 @@ impl<S: IoStream> Driver<S> {
         let local = channel.value();
         if let Some(session) = self.sessions.get_mut(&local) {
             self.transport
-                .send_amqp(local, &Performative::End(Session::build_end(error)), None)
-                .await?;
+                .queue_amqp(local, &Performative::End(Session::build_end(error)), None);
             session.begin_end(reply);
         } else {
             let _ = reply.send(Err(SessionError::msg(
@@ -524,9 +547,11 @@ impl<S: IoStream> Driver<S> {
                         session.on_peer_end(end.error.clone());
                     }
                     if !initiated_by_us {
-                        self.transport
-                            .send_amqp(local, &Performative::End(End { error: None }), None)
-                            .await?;
+                        self.transport.queue_amqp(
+                            local,
+                            &Performative::End(End { error: None }),
+                            None,
+                        );
                     }
                     self.sessions.remove(&local);
                     self.channels.release(local);
@@ -560,8 +585,16 @@ impl<S: IoStream> Driver<S> {
     }
 
     async fn do_close(&mut self, error: Option<AmqpError>) -> Result<(), ConnectError> {
-        self.send_close(error).await?;
+        self.queue_close(error);
         self.await_peer_close().await
+    }
+
+    /// Queue our `close`; [`await_peer_close`](Self::await_peer_close) writes
+    /// it (with any backlog ahead of it) while it reads.
+    fn queue_close(&mut self, error: Option<AmqpError>) {
+        self.transport
+            .queue_amqp(0, &Performative::Close(Close { error }), None);
+        self.state = ConnState::Closing;
     }
 
     async fn send_close(&mut self, error: Option<AmqpError>) -> Result<(), ConnectError> {
@@ -574,8 +607,9 @@ impl<S: IoStream> Driver<S> {
 
     async fn await_peer_close(&mut self) -> Result<(), ConnectError> {
         loop {
-            match self.transport.read_frame().await {
-                Ok(frame) => match frame.body {
+            match self.transport.next_event().await {
+                Ok(IoEvent::Drained) => continue,
+                Ok(IoEvent::Frame(frame)) => match frame.body {
                     FrameBody::Amqp(Performative::Close(c), _) => {
                         return match close_to_error(&c) {
                             Some(e) => Err(e),
@@ -591,15 +625,15 @@ impl<S: IoStream> Driver<S> {
         }
     }
 
-    /// Flush any queued outbound frames in one write, recording the keepalive.
-    async fn flush(&mut self) -> Result<(), ConnectError> {
-        let n = self.transport.pending_bytes();
+    /// Account for output queued while handling an event (it is written by
+    /// the next `next_event` poll, at the top of the loop): send metrics and
+    /// the heartbeat's "we sent something".
+    fn note_queued(&mut self) {
+        let n = self.transport.take_queued();
         if n > 0 {
-            self.transport.flush().await?;
             self.heartbeat.record_send();
             self.metrics.on_frame_sent(n);
         }
-        Ok(())
     }
 }
 
