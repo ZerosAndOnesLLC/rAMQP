@@ -67,3 +67,56 @@ async fn message_larger_than_the_session_window_round_trips() {
 
     conn.close().await.expect("close");
 }
+
+/// One connection both produces and consumes multi-MiB messages at once. The
+/// client and the broker each used to flush a whole window of frames with
+/// reads suspended, so once both had more to send than the socket buffers
+/// hold, neither read again and the connection hung for good (and with it
+/// the heartbeat). 8 MiB is inside the broker's default 16 MiB message cap.
+#[tokio::test]
+async fn large_sends_and_receives_on_one_connection_do_not_deadlock() {
+    const COUNT: usize = 16;
+    const LEN: usize = 8 * 1024 * 1024;
+    let broker = harness::loopback().await;
+    let conn = harness::connect(&broker.url()).await;
+    let session = conn.begin_session().await.expect("session");
+    let producer = session
+        .create_producer("/queues/both-ways")
+        .await
+        .expect("producer");
+    let mut consumer = session
+        .create_consumer("/queues/both-ways")
+        .await
+        .expect("consumer");
+
+    let consume = async {
+        for i in 0..COUNT {
+            let delivery = consumer.recv().await.expect("delivery");
+            let message = delivery.message().expect("decodable message");
+            match &message.body {
+                Body::Data(sections) => {
+                    let len: usize = sections.iter().map(|s| s.len()).sum();
+                    assert_eq!(len, LEN);
+                    assert!(sections.iter().all(|s| s.iter().all(|&b| b == i as u8)));
+                }
+                other => panic!("expected a data body, got {other:?}"),
+            }
+            consumer.accept(&delivery).await.expect("accept");
+        }
+    };
+    let produce = async {
+        for i in 0..COUNT {
+            producer
+                .send(Message::data(vec![i as u8; LEN]))
+                .await
+                .expect("send");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(produce, consume);
+    })
+    .await
+    .expect("producing and consuming on one connection must not deadlock");
+
+    conn.close().await.expect("close");
+}

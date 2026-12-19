@@ -668,6 +668,23 @@ impl Session {
         transport: &mut FramedTransport<S>,
         max_frame_size: usize,
     ) {
+        self.flush_sender_inner(handle, transport, max_frame_size);
+        // Work held back because the connection's write backlog is full is
+        // resumed by the owner on `IoEvent::Drained` (`resume_senders`).
+        if transport.send_backlogged()
+            && let Some(Link::Sender(s)) = self.links.get(&handle)
+            && !s.outbox.is_empty()
+        {
+            transport.note_send_throttled();
+        }
+    }
+
+    fn flush_sender_inner<S: IoStream>(
+        &mut self,
+        handle: u32,
+        transport: &mut FramedTransport<S>,
+        max_frame_size: usize,
+    ) {
         let local_channel = self.local_channel;
         let windows = &mut self.windows;
         let Some(Link::Sender(sender)) = self.links.get_mut(&handle) else {
@@ -690,7 +707,11 @@ impl Session {
             return;
         }
 
-        while !sender.outbox.is_empty() && sender.attached && sender.credit.can_send() {
+        while !sender.outbox.is_empty()
+            && sender.attached
+            && sender.credit.can_send()
+            && !transport.send_backlogged()
+        {
             // Bound outstanding unsettled deliveries: if the broker grants credit
             // but withholds dispositions, pause unsettled sends (leaving them
             // queued) rather than growing the unsettled/pending maps without
@@ -723,7 +744,8 @@ impl Session {
                 break;
             }
 
-            // Single-frame fast path.
+            // Single-frame fast path: build the transfer here and move the
+            // body into the frame (no extra refcount, no out-of-line call).
             let pending = sender.outbox.pop_front().expect("non-empty");
             let delivery_id = windows.next_outgoing_id;
             let tag = sender.next_delivery_tag();
@@ -731,19 +753,22 @@ impl Session {
             // tracked; the pre-settled fast path moves the single allocation
             // straight into the frame with no extra refcount traffic.
             let tag_for_map = (!pending.settled).then(|| tag.clone());
-            send_first_frame(
-                transport,
-                local_channel,
+            let transfer = Transfer {
                 handle,
-                delivery_id,
-                tag,
-                pending.settled,
-                pending.message_format,
-                pending.state,
-                &pending.body,
-                max_payload,
-                windows,
+                delivery_id: Some(delivery_id),
+                delivery_tag: Some(tag),
+                message_format: Some(pending.message_format),
+                settled: Some(pending.settled),
+                more: false,
+                state: pending.state,
+                ..Default::default()
+            };
+            transport.queue_transfer(
+                local_channel,
+                &Performative::Transfer(transfer),
+                pending.body,
             );
+            windows.record_outgoing();
             sender.credit.record_sent();
             if pending.settled {
                 if let Some(reply) = pending.reply {
@@ -1110,6 +1135,42 @@ impl Session {
         }
     }
 
+    /// Resume senders held back by the connection's write backlog: call on
+    /// [`IoEvent::Drained`](crate::transport::frame::IoEvent::Drained). Each
+    /// is still gated by its credit, the session window and the backlog.
+    pub fn resume_senders<S: IoStream>(
+        &mut self,
+        transport: &mut FramedTransport<S>,
+        max_frame_size: usize,
+    ) {
+        self.flush_stalled(transport, max_frame_size);
+    }
+
+    /// Flush every sender with queued work, rotating which goes first so one
+    /// link streaming a large delivery cannot keep the others waiting.
+    fn flush_stalled<S: IoStream>(
+        &mut self,
+        transport: &mut FramedTransport<S>,
+        max_frame_size: usize,
+    ) {
+        let mut stalled: Vec<u32> = self
+            .links
+            .iter()
+            .filter_map(|(&h, l)| match l {
+                Link::Sender(s) if !s.outbox.is_empty() => Some(h),
+                _ => None,
+            })
+            .collect();
+        if stalled.len() > 1 {
+            let start = self.flush_cursor % stalled.len();
+            stalled.rotate_left(start);
+            self.flush_cursor = self.flush_cursor.wrapping_add(1);
+        }
+        for handle in stalled {
+            self.flush_sender(handle, transport, max_frame_size);
+        }
+    }
+
     /// Handle an inbound flow (session window + link credit).
     pub fn on_flow<S: IoStream>(
         &mut self,
@@ -1141,22 +1202,7 @@ impl Session {
         // (a dispatch-driven peer — a broker — never gets a second nudge).
         // Each flush is still gated by that link's own credit + the window, so
         // this neither double-sends nor sends without credit.
-        let mut stalled: Vec<u32> = self
-            .links
-            .iter()
-            .filter_map(|(&h, l)| match l {
-                Link::Sender(s) if !s.outbox.is_empty() => Some(h),
-                _ => None,
-            })
-            .collect();
-        if stalled.len() > 1 {
-            let start = self.flush_cursor % stalled.len();
-            stalled.rotate_left(start);
-            self.flush_cursor = self.flush_cursor.wrapping_add(1);
-        }
-        for handle in stalled {
-            self.flush_sender(handle, transport, max_frame_size);
-        }
+        self.flush_stalled(transport, max_frame_size);
 
         // Respond to an echo request with our current flow state.
         if flow.echo {
@@ -1538,7 +1584,7 @@ fn send_continuation_frames<S: IoStream>(
     max_payload: usize,
     windows: &mut SessionWindows,
 ) -> usize {
-    while offset < body.len() && windows.can_send() {
+    while offset < body.len() && windows.can_send() && !transport.send_backlogged() {
         let end = (offset + max_payload).min(body.len());
         let transfer = Transfer {
             handle,
@@ -2949,5 +2995,106 @@ mod tests {
             reply.try_recv(),
             Ok(Ok(DeliveryState::Accepted(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn senders_pause_at_the_write_backlog_and_resume_when_it_drains() {
+        use crate::transport::frame::{IoEvent, SEND_HIGH_WATER};
+        const FRAME: usize = 64 * 1024;
+        let begin = Begin {
+            incoming_window: 10_000,
+            ..peer_begin()
+        };
+        let (mut session, _resp, _evt, mut transport, mut far) = server_session(&begin);
+        let (link_tx, _events) = mpsc::channel(16);
+        let handle = session
+            .accept_peer_attach(
+                Attach {
+                    name: "bulk".into(),
+                    handle: PEER_HANDLE,
+                    role: Role::Receiver,
+                    ..Default::default()
+                },
+                CreditMode::Manual,
+                0,
+                None,
+                link_tx,
+                &mut transport,
+            )
+            .expect("accepted")
+            .handle
+            .0;
+        session.on_flow(
+            Flow {
+                next_incoming_id: Some(0),
+                incoming_window: 10_000,
+                outgoing_window: 100,
+                handle: Some(PEER_HANDLE),
+                link_credit: Some(10),
+                delivery_count: Some(0),
+                ..Default::default()
+            },
+            &mut transport,
+            FRAME,
+        );
+        // Three 3 MiB messages: plenty of credit and window, so only the
+        // connection's write backlog can hold them back.
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            session.send_transfer(
+                handle,
+                body(3 << 20),
+                true,
+                0,
+                None,
+                Some(tx),
+                &mut transport,
+                FRAME,
+            );
+            replies.push(rx);
+        }
+        assert!(transport.send_backlogged());
+        assert!(
+            transport.pending_bytes() < SEND_HIGH_WATER + FRAME,
+            "stopped at the mark"
+        );
+        assert_eq!(
+            session.sender_backlog()[0].outbox,
+            2,
+            "one in progress, one queued"
+        );
+
+        let reader = tokio::spawn(async move {
+            let mut bytes = 0;
+            let mut last = 0;
+            while last < 3 {
+                match far.read_frame().await.unwrap().body {
+                    FrameBody::Amqp(Performative::Transfer(t), payload) => {
+                        bytes += payload.map_or(0, |p| p.len());
+                        if !t.more {
+                            last += 1;
+                        }
+                    }
+                    FrameBody::Amqp(Performative::Attach(_), _) => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            bytes
+        });
+        while session.sender_backlog()[0].outbox > 0 {
+            if let IoEvent::Drained = transport.next_event().await.unwrap() {
+                session.resume_senders(&mut transport, FRAME);
+            }
+        }
+        transport.flush().await.unwrap();
+        assert_eq!(
+            reader.await.unwrap(),
+            9 << 20,
+            "every byte of all three messages"
+        );
+        for rx in replies {
+            assert!(matches!(rx.await, Ok(Ok(DeliveryState::Accepted(_)))));
+        }
     }
 }

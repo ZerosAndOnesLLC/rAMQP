@@ -27,8 +27,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   produced a window of about 4 billion frames. It now saturates at 0, and
   the base before the peer has received anything is our `begin`'s
   next-outgoing-id rather than 0.
+- **A connection exchanging large messages both ways no longer hangs.**
+  The client driver and the broker connection task each wrote a whole
+  window of frames and waited for the write to finish without reading. When
+  both ends had more to send than the socket buffers hold (for example a
+  connection that both produces and consumes 8 MiB messages, well inside
+  the broker's 16 MiB default limit), neither read again. The connection
+  hung for good, and its heartbeat and idle-timeout stopped running. Writes
+  are now resumable: the transport writes as much as the socket accepts and
+  keeps reading in the same loop (`FramedTransport::next_event`).
+  Transfer frames stop queueing once 4 MiB is waiting to be written, and
+  resume when the backlog drains to 1 MiB (`IoEvent::Drained`). While the
+  backlog is full the client driver takes no new commands, so callers wait
+  instead of growing buffers. Closing writes the `close` frame while
+  reading, and the broker gives up on a peer that won't take its `close`
+  after 5 seconds.
 
 ### Changed
+- **Bounded send buffering, less memory for large messages.** Because
+  queued output is capped, the client no longer buffers whole batches of
+  large messages before writing them. In a 40 × 8 MiB loopback run, peak
+  client memory fell from about 630 MB to about 440 MB, and end-to-end
+  throughput rose 3–8% (64 KiB to 8 MiB messages). A write buffer that grew
+  past 1 MiB for one burst is released once written. Note that
+  `send_settled()` now completes when its frames are handed to the socket
+  rather than when they are buffered, so a pipelined producer's own timing
+  reflects real transmission.
+- `ramqp`: the client transport passes vectored writes through, so on plain
+  TCP and rustls, message bodies of 4 KiB or more go to the socket without
+  being copied into the write buffer (the broker already did this).
+- The receiver now replenishes its session window at half the configured
+  size instead of when it reaches zero, so a stream larger than the window
+  never pauses for a round trip per window.
+- Single-frame sends build their transfer inline and move the body into
+  the frame, restoring `main`'s hot-path shape after #57.
 - **Dependency refresh.** `redb` 4 → 5 (store-redb feature). The broker's
   tables use no `Option<&str|String|bool|char>` columns and no custom
   `Value` impls, so redb 5's encoding change does not touch them: existing
