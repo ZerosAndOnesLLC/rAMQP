@@ -17,7 +17,7 @@ use crate::link::Link;
 use crate::link::credit::LinkCredit;
 use crate::link::delivery::PartialDelivery;
 use crate::link::receiver::ReceiverLink;
-use crate::link::sender::{PendingSend, SenderLink};
+use crate::link::sender::{PendingSend, SendProgress, SenderLink};
 use crate::observe::SharedMetrics;
 use crate::proto::{IncomingDelivery, LinkAttached, LinkEvent, Reply, SessionEvent, SessionOpened};
 use crate::session::registry::{HandleAllocator, RemoteHandleMap};
@@ -104,6 +104,9 @@ pub struct Session {
     pending_begin: Option<Reply<SessionOpened, SessionError>>,
     pending_end: Option<Reply<(), SessionError>>,
     metrics: SharedMetrics,
+    /// Rotates which stalled sender a reopened window flushes first, so one
+    /// link streaming a large delivery cannot keep the others waiting.
+    flush_cursor: usize,
 }
 
 impl std::fmt::Debug for Session {
@@ -150,6 +153,7 @@ impl Session {
             pending_begin: Some(pending_begin),
             pending_end: None,
             metrics,
+            flush_cursor: 0,
         }
     }
 
@@ -221,6 +225,7 @@ impl Session {
             pending_begin: None,
             pending_end: None,
             metrics,
+            flush_cursor: 0,
         };
         let response = Begin {
             remote_channel: Some(remote_channel),
@@ -670,6 +675,21 @@ impl Session {
         };
         let max_payload = max_payload_per_frame(max_frame_size);
 
+        // Finish a partially sent delivery before anything else: its frames
+        // must stay contiguous on this link (other links may interleave).
+        if sender.in_progress.is_some()
+            && !resume_delivery(
+                sender,
+                transport,
+                local_channel,
+                handle,
+                max_payload,
+                windows,
+            )
+        {
+            return;
+        }
+
         while !sender.outbox.is_empty() && sender.attached && sender.credit.can_send() {
             // Bound outstanding unsettled deliveries: if the broker grants credit
             // but withholds dispositions, pause unsettled sends (leaving them
@@ -681,15 +701,29 @@ impl Session {
             {
                 break;
             }
-            // A message takes `frame_count` transfer frames; only begin it if the
-            // session outgoing-window can cover all of them (avoids over-drawing
-            // the window mid-message).
-            let body_len = front.body.len();
-            let frame_count = body_len.div_ceil(max_payload).max(1) as u32;
-            if windows.remote_incoming_window < frame_count {
+            // One frame of session window is enough to start a delivery: the
+            // rest of a multi-frame one follow as the peer's flows reopen the
+            // window. Waiting for room for the whole message never ends once
+            // the message is larger than the peer's entire window (#57).
+            if !windows.can_send() {
+                break;
+            }
+            if front.body.len() > max_payload {
+                if start_large_delivery(
+                    sender,
+                    transport,
+                    local_channel,
+                    handle,
+                    max_payload,
+                    windows,
+                    &self.metrics,
+                ) {
+                    continue;
+                }
                 break;
             }
 
+            // Single-frame fast path.
             let pending = sender.outbox.pop_front().expect("non-empty");
             let delivery_id = windows.next_outgoing_id;
             let tag = sender.next_delivery_tag();
@@ -697,7 +731,7 @@ impl Session {
             // tracked; the pre-settled fast path moves the single allocation
             // straight into the frame with no extra refcount traffic.
             let tag_for_map = (!pending.settled).then(|| tag.clone());
-            send_message_frames(
+            send_first_frame(
                 transport,
                 local_channel,
                 handle,
@@ -1107,7 +1141,7 @@ impl Session {
         // (a dispatch-driven peer — a broker — never gets a second nudge).
         // Each flush is still gated by that link's own credit + the window, so
         // this neither double-sends nor sends without credit.
-        let stalled: Vec<u32> = self
+        let mut stalled: Vec<u32> = self
             .links
             .iter()
             .filter_map(|(&h, l)| match l {
@@ -1115,6 +1149,11 @@ impl Session {
                 _ => None,
             })
             .collect();
+        if stalled.len() > 1 {
+            let start = self.flush_cursor % stalled.len();
+            stalled.rotate_left(start);
+            self.flush_cursor = self.flush_cursor.wrapping_add(1);
+        }
         for handle in stalled {
             self.flush_sender(handle, transport, max_frame_size);
         }
@@ -1319,11 +1358,140 @@ fn max_payload_per_frame(max_frame_size: usize) -> usize {
         .max(1)
 }
 
-/// Encode and queue the (possibly multi-frame) transfer(s) for one message,
-/// advancing the session outgoing-id once per frame. The performative is
-/// serialized exactly once per frame — never re-encoded to probe its size.
+/// Start a delivery whose body needs more than one transfer frame: queue its
+/// first frame and as many continuation frames as the peer's session window
+/// allows. Credit and settlement bookkeeping happen here, at the first frame,
+/// so a peer flow arriving mid-delivery accounts for it. Returns `true` when
+/// the last frame was queued; otherwise the delivery stays at the outbox
+/// front with its resume point in `in_progress`.
+#[cold]
 #[allow(clippy::too_many_arguments)]
-fn send_message_frames<S: IoStream>(
+fn start_large_delivery<S: IoStream>(
+    sender: &mut SenderLink,
+    transport: &mut FramedTransport<S>,
+    channel: u16,
+    handle: u32,
+    max_payload: usize,
+    windows: &mut SessionWindows,
+    metrics: &SharedMetrics,
+) -> bool {
+    let settled = sender.outbox.front().expect("non-empty").settled;
+    let delivery_id = windows.next_outgoing_id;
+    let tag = sender.next_delivery_tag();
+    let tag_for_map = (!settled).then(|| tag.clone());
+    let front = sender.outbox.front_mut().expect("non-empty");
+    // An unsettled send's reply waits on the disposition; a pre-settled one
+    // stays with the delivery until its last frame is queued.
+    let reply = if settled { None } else { front.reply.take() };
+    let offset = send_first_frame(
+        transport,
+        channel,
+        handle,
+        delivery_id,
+        tag,
+        settled,
+        front.message_format,
+        front.state.take(),
+        &front.body,
+        max_payload,
+        windows,
+    );
+    let offset = send_continuation_frames(
+        transport,
+        channel,
+        handle,
+        &front.body,
+        offset,
+        max_payload,
+        windows,
+    );
+    let complete = offset == front.body.len();
+    sender.credit.record_sent();
+    if let Some(tag) = tag_for_map {
+        sender.unsettled.insert(delivery_id, tag, None);
+        metrics.on_inflight(1);
+        if let Some(reply) = reply {
+            sender
+                .pending
+                .insert(delivery_id, (reply, std::time::Instant::now()));
+        }
+    }
+    if complete {
+        complete_delivery(sender.outbox.pop_front().expect("non-empty"));
+    } else {
+        sender.in_progress = Some(SendProgress {
+            delivery_id,
+            offset,
+        });
+    }
+    complete
+}
+
+/// Continue the partially sent delivery at the outbox front. It already
+/// holds its credit, so only attachment and the session window gate it.
+/// Returns `true` once it is finished (fully sent or aborted) and the link
+/// may start its next delivery.
+#[cold]
+fn resume_delivery<S: IoStream>(
+    sender: &mut SenderLink,
+    transport: &mut FramedTransport<S>,
+    channel: u16,
+    handle: u32,
+    max_payload: usize,
+    windows: &mut SessionWindows,
+) -> bool {
+    let Some(progress) = sender.in_progress else {
+        return true;
+    };
+    if !sender.attached {
+        return false;
+    }
+    let front = sender
+        .outbox
+        .front()
+        .expect("an in-progress delivery stays at the outbox front");
+    if !front.settled && !sender.unsettled.contains(progress.delivery_id) {
+        // The peer settled it before the last frame (e.g. rejected it early):
+        // abort the rest instead of streaming dead bytes.
+        if !windows.can_send() {
+            return false;
+        }
+        let abort = Transfer {
+            handle,
+            aborted: true,
+            ..Default::default()
+        };
+        transport.queue_amqp(channel, &Performative::Transfer(abort), None);
+        windows.record_outgoing();
+        sender.in_progress = None;
+        sender.outbox.pop_front();
+        return true;
+    }
+    let offset = send_continuation_frames(
+        transport,
+        channel,
+        handle,
+        &front.body,
+        progress.offset,
+        max_payload,
+        windows,
+    );
+    if offset < front.body.len() {
+        sender.in_progress = Some(SendProgress { offset, ..progress });
+        return false;
+    }
+    sender.in_progress = None;
+    complete_delivery(sender.outbox.pop_front().expect("non-empty"));
+    true
+}
+
+/// Queue the first transfer frame of a delivery (it alone carries the
+/// delivery-id, tag, format, settled flag and state) and return how many
+/// body bytes it carried. The caller has checked the session window. The
+/// performative is serialized exactly once — never re-encoded to probe its
+/// size.
+#[allow(clippy::too_many_arguments)]
+fn send_first_frame<S: IoStream>(
     transport: &mut FramedTransport<S>,
     channel: u16,
     handle: u32,
@@ -1335,56 +1503,64 @@ fn send_message_frames<S: IoStream>(
     body: &Bytes,
     max_payload: usize,
     windows: &mut SessionWindows,
-) {
-    if body.len() <= max_payload {
-        let first = Transfer {
+) -> usize {
+    let end = body.len().min(max_payload);
+    let more = end < body.len();
+    let chunk = if more {
+        body.slice(..end)
+    } else {
+        body.clone()
+    };
+    let first = Transfer {
+        handle,
+        delivery_id: Some(delivery_id),
+        delivery_tag: Some(tag),
+        message_format: Some(message_format),
+        settled: Some(settled),
+        more,
+        state,
+        ..Default::default()
+    };
+    transport.queue_transfer(channel, &Performative::Transfer(first), chunk);
+    windows.record_outgoing();
+    end
+}
+
+/// Queue continuation frames of a delivery from `offset` while the peer's
+/// session window has room, advancing the outgoing-id once per frame; return
+/// the new offset (`body.len()` once the last frame is queued).
+fn send_continuation_frames<S: IoStream>(
+    transport: &mut FramedTransport<S>,
+    channel: u16,
+    handle: u32,
+    body: &Bytes,
+    mut offset: usize,
+    max_payload: usize,
+    windows: &mut SessionWindows,
+) -> usize {
+    while offset < body.len() && windows.can_send() {
+        let end = (offset + max_payload).min(body.len());
+        let transfer = Transfer {
             handle,
-            delivery_id: Some(delivery_id),
-            delivery_tag: Some(tag),
-            message_format: Some(message_format),
-            settled: Some(settled),
-            more: false,
-            state,
+            more: end < body.len(),
             ..Default::default()
         };
-        transport.queue_transfer(channel, &Performative::Transfer(first), body.clone());
-        windows.record_outgoing();
-        return;
-    }
-
-    // Only the first transfer of a multi-frame delivery carries the tag; move
-    // the single allocation into it rather than cloning.
-    let mut tag = Some(tag);
-    let mut offset = 0;
-    let mut first_frame = true;
-    while offset < body.len() {
-        let end = (offset + max_payload).min(body.len());
-        let is_last = end == body.len();
-        let chunk = body.slice(offset..end);
-        // The delivery state (e.g. transactional-state) rides only the first
-        // frame of a multi-frame delivery.
-        let transfer = if first_frame {
-            Transfer {
-                handle,
-                delivery_id: Some(delivery_id),
-                delivery_tag: tag.take(),
-                message_format: Some(message_format),
-                settled: Some(settled),
-                more: !is_last,
-                state: state.clone(),
-                ..Default::default()
-            }
-        } else {
-            Transfer {
-                handle,
-                more: !is_last,
-                ..Default::default()
-            }
-        };
-        transport.queue_transfer(channel, &Performative::Transfer(transfer), chunk);
+        transport.queue_transfer(
+            channel,
+            &Performative::Transfer(transfer),
+            body.slice(offset..end),
+        );
         windows.record_outgoing();
         offset = end;
-        first_frame = false;
+    }
+    offset
+}
+
+/// A delivery's last frame is queued: a pre-settled send is done now (an
+/// unsettled one's reply already moved to `pending`, awaiting disposition).
+fn complete_delivery(done: PendingSend) {
+    if let Some(reply) = done.reply {
+        let _ = reply.send(Ok(DeliveryState::Accepted(Accepted::default())));
     }
 }
 
@@ -2360,5 +2536,418 @@ mod tests {
             )
             .expect_err("second exceeds handle-max");
         assert_eq!(err.kind(), ErrorKind::Capacity);
+    }
+
+    // ---- large deliveries spanning session-window updates (#57) ----
+
+    /// A frame size that leaves exactly 10 body bytes per transfer frame.
+    const SMALL_FRAME: usize = 8 + TRANSFER_PERF_BOUND + 10;
+    /// The peer's handle for our sender link in [`sender_with_window`].
+    const PEER_HANDLE: u32 = 9;
+
+    /// A mapped server session with one accepted sender link: the peer
+    /// advertises a `window`-frame incoming window and grants `credit`.
+    async fn sender_with_window(
+        window: u32,
+        credit: u32,
+    ) -> (
+        Session,
+        FramedTransport<DuplexStream>,
+        FramedTransport<DuplexStream>,
+        u32,
+        mpsc::Receiver<LinkEvent>,
+    ) {
+        let begin = Begin {
+            incoming_window: window,
+            ..peer_begin()
+        };
+        let (mut session, _resp, _evt, mut transport, mut far) = server_session(&begin);
+        let (link_tx, link_rx) = mpsc::channel(16);
+        let accepted = session
+            .accept_peer_attach(
+                Attach {
+                    name: "big".into(),
+                    handle: PEER_HANDLE,
+                    role: Role::Receiver,
+                    ..Default::default()
+                },
+                CreditMode::Manual,
+                0,
+                None,
+                link_tx,
+                &mut transport,
+            )
+            .expect("accepted");
+        session.on_flow(
+            Flow {
+                next_incoming_id: Some(0),
+                incoming_window: window,
+                outgoing_window: 100,
+                handle: Some(PEER_HANDLE),
+                link_credit: Some(credit),
+                delivery_count: Some(0),
+                ..Default::default()
+            },
+            &mut transport,
+            SMALL_FRAME,
+        );
+        transport.flush().await.unwrap();
+        match far.read_frame().await.unwrap().body {
+            FrameBody::Amqp(Performative::Attach(_), _) => {}
+            other => panic!("expected our attach, got {other:?}"),
+        }
+        (session, transport, far, accepted.handle.0, link_rx)
+    }
+
+    /// The peer has seen `seen` of our transfers and reopens its window to
+    /// `window`.
+    fn reopen(
+        session: &mut Session,
+        transport: &mut FramedTransport<DuplexStream>,
+        seen: u32,
+        window: u32,
+    ) {
+        session.on_flow(
+            Flow {
+                next_incoming_id: Some(seen),
+                incoming_window: window,
+                outgoing_window: 100,
+                ..Default::default()
+            },
+            transport,
+            SMALL_FRAME,
+        );
+    }
+
+    /// Flush and read exactly `n` frames, which must all be transfers; then
+    /// check that nothing else was sent.
+    async fn transfers(
+        transport: &mut FramedTransport<DuplexStream>,
+        far: &mut FramedTransport<DuplexStream>,
+        n: usize,
+    ) -> Vec<(Transfer, Bytes)> {
+        transport.flush().await.unwrap();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), far.read_frame())
+                .await
+                .unwrap_or_else(|_| panic!("only {i} of {n} expected transfers were sent"));
+            match frame.unwrap().body {
+                FrameBody::Amqp(Performative::Transfer(t), payload) => {
+                    out.push((t, payload.unwrap_or_default()))
+                }
+                other => panic!("expected a transfer, got {other:?}"),
+            }
+        }
+        assert_quiet(far).await;
+        out
+    }
+
+    async fn assert_quiet(far: &mut FramedTransport<DuplexStream>) {
+        let next =
+            tokio::time::timeout(std::time::Duration::from_millis(20), far.read_frame()).await;
+        assert!(
+            next.is_err(),
+            "unexpected extra frame: {:?}",
+            next.map(|f| f.map(|f| f.body))
+        );
+    }
+
+    fn body(len: usize) -> Bytes {
+        (0..len).map(|i| i as u8).collect::<Vec<u8>>().into()
+    }
+
+    fn send(
+        session: &mut Session,
+        transport: &mut FramedTransport<DuplexStream>,
+        handle: u32,
+        payload: Bytes,
+        settled: bool,
+    ) -> tokio::sync::oneshot::Receiver<Result<DeliveryState, crate::error::SendError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        session.send_transfer(
+            handle,
+            payload,
+            settled,
+            0,
+            None,
+            Some(tx),
+            transport,
+            SMALL_FRAME,
+        );
+        rx
+    }
+
+    #[tokio::test]
+    async fn delivery_larger_than_the_peer_window_streams_across_flows() {
+        // A 5-frame message against a 2-frame window: before #57 nothing was
+        // ever sent, because the whole message had to fit the window.
+        let (mut session, mut transport, mut far, handle, _events) =
+            sender_with_window(2, 10).await;
+        let message = body(50);
+        let mut reply = send(&mut session, &mut transport, handle, message.clone(), false);
+
+        let mut got = transfers(&mut transport, &mut far, 2).await;
+        let (first, _) = &got[0];
+        assert_eq!(first.delivery_id, Some(0));
+        assert!(first.delivery_tag.is_some());
+        assert_eq!(first.settled, Some(false));
+        assert!(first.more);
+        assert!(got[1].0.delivery_id.is_none() && got[1].0.delivery_tag.is_none());
+        assert!(got[1].0.more);
+
+        reopen(&mut session, &mut transport, 2, 2);
+        got.extend(transfers(&mut transport, &mut far, 2).await);
+        reopen(&mut session, &mut transport, 4, 2);
+        got.extend(transfers(&mut transport, &mut far, 1).await);
+        assert!(!got[4].0.more, "last frame ends the delivery");
+        assert!(
+            got[2..4]
+                .iter()
+                .all(|(t, _)| t.more && t.delivery_id.is_none())
+        );
+        let wire: Vec<u8> = got.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+        assert_eq!(wire, message, "body arrives intact and in order");
+
+        assert!(
+            reply.try_recv().is_err(),
+            "unsettled send waits for the disposition"
+        );
+        session.on_disposition(Disposition {
+            role: Role::Receiver,
+            first: 0,
+            settled: true,
+            state: Some(DeliveryState::Accepted(Accepted::default())),
+            ..Default::default()
+        });
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Ok(DeliveryState::Accepted(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn presettled_large_delivery_completes_only_after_its_last_frame() {
+        let (mut session, mut transport, mut far, handle, _events) =
+            sender_with_window(3, 10).await;
+        let mut reply = send(&mut session, &mut transport, handle, body(45), true);
+        let got = transfers(&mut transport, &mut far, 3).await;
+        assert_eq!(got[0].0.settled, Some(true));
+        assert!(reply.try_recv().is_err(), "2 frames still to go");
+
+        reopen(&mut session, &mut transport, 3, 3);
+        let rest = transfers(&mut transport, &mut far, 2).await;
+        assert!(!rest[1].0.more);
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Ok(DeliveryState::Accepted(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn in_progress_delivery_resumes_without_credit_and_blocks_the_next() {
+        // One credit: the first message spends it on its first frame, keeps
+        // streaming with credit 0, and the second message waits for credit.
+        let (mut session, mut transport, mut far, handle, _events) = sender_with_window(2, 1).await;
+        let _a = send(&mut session, &mut transport, handle, body(30), true);
+        let _b = send(&mut session, &mut transport, handle, body(5), true);
+        transfers(&mut transport, &mut far, 2).await;
+
+        reopen(&mut session, &mut transport, 2, 10);
+        let rest = transfers(&mut transport, &mut far, 1).await;
+        assert!(
+            !rest[0].0.more,
+            "first delivery finishes; the second has no credit"
+        );
+
+        session.on_flow(
+            Flow {
+                next_incoming_id: Some(3),
+                incoming_window: 10,
+                outgoing_window: 100,
+                handle: Some(PEER_HANDLE),
+                link_credit: Some(1),
+                delivery_count: Some(1),
+                ..Default::default()
+            },
+            &mut transport,
+            SMALL_FRAME,
+        );
+        let second = transfers(&mut transport, &mut far, 1).await;
+        assert_eq!(second[0].0.delivery_id, Some(3));
+        assert!(second[0].0.delivery_tag.is_some() && !second[0].0.more);
+    }
+
+    #[tokio::test]
+    async fn other_links_interleave_while_one_delivery_is_in_progress() {
+        let (mut session, mut transport, mut far, big, _events) = sender_with_window(3, 10).await;
+        let (link_tx, _small_events) = mpsc::channel(16);
+        let small = session
+            .accept_peer_attach(
+                Attach {
+                    name: "small".into(),
+                    handle: 10,
+                    role: Role::Receiver,
+                    ..Default::default()
+                },
+                CreditMode::Manual,
+                0,
+                None,
+                link_tx,
+                &mut transport,
+            )
+            .expect("accepted")
+            .handle
+            .0;
+        session.on_flow(
+            Flow {
+                next_incoming_id: Some(0),
+                incoming_window: 3,
+                outgoing_window: 100,
+                handle: Some(10),
+                link_credit: Some(10),
+                delivery_count: Some(0),
+                ..Default::default()
+            },
+            &mut transport,
+            SMALL_FRAME,
+        );
+        transport.flush().await.unwrap();
+        assert!(matches!(
+            far.read_frame().await.unwrap().body,
+            FrameBody::Amqp(Performative::Attach(_), _)
+        ));
+
+        let _a = send(&mut session, &mut transport, big, body(60), true);
+        let _b = send(&mut session, &mut transport, small, body(4), true);
+        let mut got = transfers(&mut transport, &mut far, 3).await;
+        assert!(
+            got.iter().all(|(t, _)| t.handle == big),
+            "window full of the big delivery"
+        );
+
+        reopen(&mut session, &mut transport, 3, 10);
+        got.extend(transfers(&mut transport, &mut far, 4).await);
+        // Which link a reopened window flushes first rotates, so the small
+        // delivery may land before or after the rest of the big one; either
+        // way its delivery-id is the transfer-id of its own frame.
+        let small_at: Vec<usize> = (0..got.len())
+            .filter(|&i| got[i].0.handle == small)
+            .collect();
+        assert_eq!(small_at.len(), 1);
+        assert_eq!(got[small_at[0]].0.delivery_id, Some(small_at[0] as u32));
+        let big_frames: Vec<_> = got.iter().filter(|(t, _)| t.handle == big).collect();
+        assert_eq!(big_frames.len(), 6);
+        assert!(big_frames[1..].iter().all(|(t, _)| t.delivery_id.is_none()));
+        assert!(!big_frames[5].0.more);
+    }
+
+    #[tokio::test]
+    async fn peer_detach_mid_delivery_stops_sending_and_fails_the_send() {
+        let (mut session, mut transport, mut far, handle, _events) =
+            sender_with_window(2, 10).await;
+        let reply = send(&mut session, &mut transport, handle, body(50), false);
+        transfers(&mut transport, &mut far, 2).await;
+
+        session.on_peer_detach(
+            Detach {
+                handle: PEER_HANDLE,
+                closed: true,
+                error: None,
+            },
+            &mut transport,
+        );
+        reopen(&mut session, &mut transport, 2, 10);
+        transport.flush().await.unwrap();
+        assert!(matches!(
+            far.read_frame().await.unwrap().body,
+            FrameBody::Amqp(Performative::Detach(_), _)
+        ));
+        assert_quiet(&mut far).await;
+        assert!(
+            reply.await.is_err(),
+            "the send's reply is dropped, not left pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_the_in_progress_delivery() {
+        let (mut session, mut transport, mut far, handle, _events) = sender_with_window(2, 1).await;
+        let _a = send(&mut session, &mut transport, handle, body(30), true);
+        transfers(&mut transport, &mut far, 2).await;
+
+        // The peer asks to drain 4 more credits while the delivery is half sent.
+        session.on_flow(
+            Flow {
+                next_incoming_id: Some(2),
+                incoming_window: 0,
+                outgoing_window: 100,
+                handle: Some(PEER_HANDLE),
+                link_credit: Some(4),
+                delivery_count: Some(1),
+                drain: true,
+                ..Default::default()
+            },
+            &mut transport,
+            SMALL_FRAME,
+        );
+        transport.flush().await.unwrap();
+        assert_quiet(&mut far).await;
+
+        reopen(&mut session, &mut transport, 2, 10);
+        transport.flush().await.unwrap();
+        match far.read_frame().await.unwrap().body {
+            FrameBody::Amqp(Performative::Transfer(t), _) => assert!(!t.more),
+            other => panic!("expected the last frame, got {other:?}"),
+        }
+        match far.read_frame().await.unwrap().body {
+            FrameBody::Amqp(Performative::Flow(f), _) => {
+                assert_eq!(f.link_credit, Some(0));
+                assert_eq!(f.delivery_count, Some(5));
+            }
+            other => panic!("expected the drain echo, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delivery_settled_early_by_the_peer_is_aborted() {
+        let (mut session, mut transport, mut far, handle, _events) =
+            sender_with_window(2, 10).await;
+        let mut reply = send(&mut session, &mut transport, handle, body(50), false);
+        transfers(&mut transport, &mut far, 2).await;
+
+        session.on_disposition(Disposition {
+            role: Role::Receiver,
+            first: 0,
+            settled: true,
+            state: Some(DeliveryState::Rejected(Default::default())),
+            ..Default::default()
+        });
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Ok(DeliveryState::Rejected(_)))
+        ));
+
+        reopen(&mut session, &mut transport, 2, 10);
+        let got = transfers(&mut transport, &mut far, 1).await;
+        assert!(got[0].0.aborted && got[0].1.is_empty());
+
+        // The link is free for the next delivery.
+        let _next = send(&mut session, &mut transport, handle, body(5), true);
+        let next = transfers(&mut transport, &mut far, 1).await;
+        assert!(next[0].0.delivery_tag.is_some() && !next[0].0.aborted);
+    }
+
+    #[tokio::test]
+    async fn empty_body_is_one_final_frame() {
+        let (mut session, mut transport, mut far, handle, _events) =
+            sender_with_window(1, 10).await;
+        let mut reply = send(&mut session, &mut transport, handle, Bytes::new(), true);
+        let got = transfers(&mut transport, &mut far, 1).await;
+        assert!(!got[0].0.more && got[0].1.is_empty());
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Ok(DeliveryState::Accepted(_)))
+        ));
     }
 }
