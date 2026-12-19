@@ -5,7 +5,24 @@ All notable changes to ramqp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.5] - 2026-12-19
+
+`ramqp` 0.8.5, `ramqp-core` 0.2.9 and `ramqp-broker` 0.14.0. This release
+fixes large messages that never sent (#57) and a connection that hung when
+large messages went both ways. It also bounds send buffering and moves TLS to
+post-quantum key exchange. The client changes are fixes plus additive API, so
+`ramqp = "0.8"` picks them up.
+
+**Upgrade note (TLS backend):** the `ramqp` `rustls` feature and the broker's
+`tls` feature now use rustls's `aws-lc-rs` provider instead of `ring`. The
+API is unchanged, but these builds now compile `aws-lc-sys`, which needs a C
+compiler, and CMake on some targets (see the aws-lc-rs platform notes).
+Builds without those TLS features are unaffected.
+
+**Upgrade note (settled sends):** `send_settled()` now completes when its
+frames are handed to the socket, not when they are buffered in memory. A
+pipelined producer therefore measures real transmission, and at most about
+4 MiB of output is buffered per connection.
 
 ### Fixed
 - **Large messages no longer stall forever (#57).** A message needing more
