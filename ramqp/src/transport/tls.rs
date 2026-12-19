@@ -12,7 +12,7 @@ use super::TlsConfig;
 use crate::error::{ConnectError, ErrorKind};
 
 /// Establish a `rustls` TLS session over `tcp`, applying `cfg`'s trust anchors,
-/// client identity, and server-name policy. Uses the `ring` crypto provider
+/// client identity, and server-name policy. Uses the `aws-lc-rs` crypto provider
 /// explicitly (no reliance on a process-global default provider).
 #[cfg(feature = "rustls")]
 pub async fn connect_rustls(
@@ -25,7 +25,7 @@ pub async fn connect_rustls(
     use tokio_rustls::rustls::pki_types::ServerName;
     use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
 
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

@@ -1,6 +1,7 @@
-//! Server TLS (issue #37 §4): rustls on the `ring` provider (`tls`) or on
-//! AWS-LC's FIPS 140-3 module (`fips`), with certificates reloaded from disk
-//! when they change and optional client-certificate verification (mTLS).
+//! Server TLS (issue #37 §4): rustls on the AWS-LC provider (`tls`, with
+//! X25519MLKEM768 post-quantum hybrid key exchange) or on AWS-LC's FIPS
+//! 140-3 module (`fips`), with certificates reloaded from disk when they
+//! change and optional client-certificate verification (mTLS).
 //!
 //! The same machinery serves the AMQP TLS listener, the management
 //! endpoint, and the cluster fabric (which also dials out with a client
@@ -25,7 +26,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use crate::config::TlsServerConfig;
 
 /// The crypto provider for this build: AWS-LC FIPS under `fips` (which
-/// wins if both features are on), else ring.
+/// wins if both features are on), else AWS-LC (non-FIPS).
 pub(crate) fn provider() -> Arc<CryptoProvider> {
     #[cfg(feature = "fips")]
     {
@@ -33,7 +34,7 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
     }
     #[cfg(not(feature = "fips"))]
     {
-        Arc::new(rustls::crypto::ring::default_provider())
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     }
 }
 

@@ -169,7 +169,8 @@ key = "order.#"
 
 ### TLS and FIPS
 
-Build with `--features tls` (rustls on ring) or, for FIPS 140-3,
+Build with `--features tls` (rustls on AWS-LC, with X25519MLKEM768 post-quantum
+hybrid key exchange) or, for FIPS 140-3,
 `--no-default-features --features fips,jemalloc,store-redb` (rustls **and**
 SCRAM hashing on AWS-LC's FIPS module; needs CMake and Go to build). The
 daemon logs `FIPS build: …` at startup and refuses to run if the module is
