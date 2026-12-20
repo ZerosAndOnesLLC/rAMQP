@@ -1106,30 +1106,40 @@ impl<S: IoStream> BrokerConnection<S> {
                     &mut self.transport,
                     self.max_frame_size,
                 );
-                self.settlements.push(Box::pin(async move {
-                    let action = match reply_rx.await {
-                        Ok(Ok(state)) => match txn_state(&state) {
-                            // A transactional settlement: stage it under the
-                            // transaction (applied/undone at discharge).
-                            Some(ts) => SettleAction::Txn(
-                                ts.txn_id,
-                                ts.outcome
-                                    .as_ref()
-                                    .map(outcome_to_settle)
-                                    .unwrap_or(SettleOutcome::Ack),
-                            ),
-                            None => SettleAction::Now(state_to_outcome(&state)),
-                        },
-                        // Link/connection died with the delivery unsettled:
-                        // requeue it as a failed attempt, as RabbitMQ 4.x
-                        // does (AMQP 1.0 §3.2.1 `delivery-count` counts
-                        // unsuccessful attempts; #54). It counts towards a
-                        // delivery limit too. A no-op if an unsubscribe
-                        // already requeued it.
-                        Ok(Err(_)) | Err(_) => SettleAction::Now(SettleOutcome::RequeueFailed),
-                    };
-                    (queue_tx, sub, msg_id, action)
-                }));
+                // Unconstrained: polled while the task's coop budget is spent,
+                // a tokio oneshot returns `Pending` without registering its
+                // waker (the wake is deferred until the runtime next polls its
+                // driver). The future then sits outside `FuturesUnordered`'s
+                // ready queue even after the peer's accept resolves it, so a
+                // detach's settlement drain misses it, sends `Unsubscribe`
+                // first, and the accepted message is redelivered. These
+                // futures only await one oneshot, so exempting them from the
+                // budget cannot starve anything.
+                self.settlements
+                    .push(Box::pin(tokio::task::unconstrained(async move {
+                        let action = match reply_rx.await {
+                            Ok(Ok(state)) => match txn_state(&state) {
+                                // A transactional settlement: stage it under the
+                                // transaction (applied/undone at discharge).
+                                Some(ts) => SettleAction::Txn(
+                                    ts.txn_id,
+                                    ts.outcome
+                                        .as_ref()
+                                        .map(outcome_to_settle)
+                                        .unwrap_or(SettleOutcome::Ack),
+                                ),
+                                None => SettleAction::Now(state_to_outcome(&state)),
+                            },
+                            // Link/connection died with the delivery unsettled:
+                            // requeue it as a failed attempt, as RabbitMQ 4.x
+                            // does (AMQP 1.0 §3.2.1 `delivery-count` counts
+                            // unsuccessful attempts; #54). It counts towards a
+                            // delivery limit too. A no-op if an unsubscribe
+                            // already requeued it.
+                            Ok(Err(_)) | Err(_) => SettleAction::Now(SettleOutcome::RequeueFailed),
+                        };
+                        (queue_tx, sub, msg_id, action)
+                    })));
             }
             ConnCmd::ReleaseIncoming {
                 channel,

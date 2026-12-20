@@ -59,6 +59,16 @@ pipelined producer therefore measures real transmission, and at most about
   instead of growing buffers. Closing writes the `close` frame while
   reading, and the broker gives up on a peer that won't take its `close`
   after 5 seconds.
+- `ramqp-broker`: an accepted message could be redelivered after its
+  consumer detached. The broker's per-delivery settlement futures await a
+  tokio oneshot. When polled after the connection task's cooperative budget
+  was spent, a oneshot returns `Pending` without registering its waker, so
+  the future dropped out of the ready queue even after the client's accept
+  resolved it. The detach's settlement drain then missed the accept and sent
+  `Unsubscribe` first, which requeued the message. The faster connection
+  loop above made this common (about 8% of runs of
+  `transient_churn_never_redelivers_accepted`). Settlement futures now run
+  unconstrained: 0 failures in 100 runs.
 
 ### Changed
 - **Bounded send buffering, less memory for large messages.** Because
