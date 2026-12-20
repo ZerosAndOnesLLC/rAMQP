@@ -1726,7 +1726,6 @@ dependencies = [
  "clap",
  "futures-util",
  "ramqp",
- "serde",
  "serde_json",
  "tokio",
 ]

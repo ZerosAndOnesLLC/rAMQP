@@ -161,9 +161,8 @@ async fn amqps_listener_serves_tls_clients() {
     shutdown.shutdown();
 }
 
-/// Multi-MiB bodies both ways on one TLS connection: the client's gathered
-/// (vectored) body writes go through rustls, and neither side may stop
-/// reading while it writes.
+/// Multi-MiB bodies both ways on one TLS connection: neither side may stop
+/// reading while it writes, with every byte going through rustls.
 #[tokio::test]
 async fn large_messages_both_ways_over_tls() {
     use ramqp::types::messaging::Body;

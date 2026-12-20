@@ -80,9 +80,6 @@ pipelined producer therefore measures real transmission, and at most about
   `send_settled()` now completes when its frames are handed to the socket
   rather than when they are buffered, so a pipelined producer's own timing
   reflects real transmission.
-- `ramqp`: the client transport passes vectored writes through, so on plain
-  TCP and rustls, message bodies of 4 KiB or more go to the socket without
-  being copied into the write buffer (the broker already did this).
 - The receiver now replenishes its session window at half the configured
   size instead of when it reaches zero, so a stream larger than the window
   never pauses for a round trip per window.
