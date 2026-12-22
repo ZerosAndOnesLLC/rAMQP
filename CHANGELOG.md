@@ -5,7 +5,24 @@ All notable changes to ramqp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.5] - 2026-12-19
+
+`ramqp` 0.8.5, `ramqp-core` 0.2.9 and `ramqp-broker` 0.14.0. This release
+fixes large messages that never sent (#57) and a connection that hung when
+large messages went both ways. It also bounds send buffering and moves TLS to
+post-quantum key exchange. The client changes are fixes plus additive API, so
+`ramqp = "0.8"` picks them up.
+
+**Upgrade note (TLS backend):** the `ramqp` `rustls` feature and the broker's
+`tls` feature now use rustls's `aws-lc-rs` provider instead of `ring`. The
+API is unchanged, but these builds now compile `aws-lc-sys`, which needs a C
+compiler, and CMake on some targets (see the aws-lc-rs platform notes).
+Builds without those TLS features are unaffected.
+
+**Upgrade note (settled sends):** `send_settled()` now completes when its
+frames are handed to the socket, not when they are buffered in memory. A
+pipelined producer therefore measures real transmission, and at most about
+4 MiB of output is buffered per connection.
 
 ### Fixed
 - **Large messages no longer stall forever (#57).** A message needing more
@@ -42,6 +59,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of growing buffers. Closing writes the `close` frame while
   reading, and the broker gives up on a peer that won't take its `close`
   after 5 seconds.
+- `ramqp-broker`: an accepted message could be redelivered after its
+  consumer detached. The broker's per-delivery settlement futures await a
+  tokio oneshot. When polled after the connection task's cooperative budget
+  was spent, a oneshot returns `Pending` without registering its waker, so
+  the future dropped out of the ready queue even after the client's accept
+  resolved it. The detach's settlement drain then missed the accept and sent
+  `Unsubscribe` first, which requeued the message. The faster connection
+  loop above made this common (about 8% of runs of
+  `transient_churn_never_redelivers_accepted`). Settlement futures now run
+  unconstrained: 0 failures in 100 runs.
 
 ### Changed
 - **Bounded send buffering, less memory for large messages.** Because
@@ -53,9 +80,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `send_settled()` now completes when its frames are handed to the socket
   rather than when they are buffered, so a pipelined producer's own timing
   reflects real transmission.
-- `ramqp`: the client transport passes vectored writes through, so on plain
-  TCP and rustls, message bodies of 4 KiB or more go to the socket without
-  being copied into the write buffer (the broker already did this).
 - The receiver now replenishes its session window at half the configured
   size instead of when it reaches zero, so a stream larger than the window
   never pauses for a round trip per window.

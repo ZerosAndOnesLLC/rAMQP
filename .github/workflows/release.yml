@@ -138,8 +138,11 @@ jobs:
           RAMQP_BROKER_ADDRESS: ramqp.it
         # Single-node Artemis holds connections for a 60s TTL, so the suite's
         # rapid open/close churn makes it slow but stable; the suite already
-        # retries connects to absorb this.
-        run: cargo test --test broker -- --ignored --test-threads=1
+        # retries connects to absorb this. The large-message test is skipped
+        # here: Artemis pages its ~1000 large-message chunks to disk, which
+        # stalls the next tests' handshakes past their retries (it targets
+        # RabbitMQ's session window and runs in the RabbitMQ job).
+        run: cargo test --test broker -- --ignored --test-threads=1 --skip message_larger_than_the_session_window
 
   # Our OWN broker: run the same client interop suite against ramqp-broker that
   # we run against RabbitMQ and Artemis — apples-to-apples proof it speaks

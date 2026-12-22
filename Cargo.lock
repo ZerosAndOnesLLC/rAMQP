@@ -1633,7 +1633,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "ramqp"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "base64",
  "bytes",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "ramqp-broker"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64",
  "bytes",
@@ -1701,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "ramqp-core"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1726,7 +1726,6 @@ dependencies = [
  "clap",
  "futures-util",
  "ramqp",
- "serde",
  "serde_json",
  "tokio",
 ]

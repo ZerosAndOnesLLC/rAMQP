@@ -278,9 +278,15 @@ stage_interop() {
     if ensure_artemis; then
         artemis_fresh_queue ramqp.it
         log "ramqp client vs ActiveMQ Artemis"
+        # The large-message test (4 MiB over 4 KiB frames, written to cross
+        # RabbitMQ's 400-frame session window) makes Artemis page ~1000 large-
+        # message chunks to disk; on a single-node container that stalls the
+        # next tests' handshakes past their retries. It runs against RabbitMQ
+        # and ramqp-brokerd, where the window it targets exists.
         RAMQP_BROKER_URL="amqp://admin:admin@localhost:$QA_ARTEMIS_PORT" \
             RAMQP_BROKER_ADDRESS=ramqp.it \
-            cargo test -p ramqp --test broker -- --ignored --test-threads=1 || fail=1
+            cargo test -p ramqp --test broker -- --ignored --test-threads=1 \
+            --skip message_larger_than_the_session_window || fail=1
     else
         log "Artemis unavailable: FAIL"; fail=1
     fi
